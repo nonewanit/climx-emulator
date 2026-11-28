@@ -48,6 +48,13 @@ case "$STAGE" in
     *)         usage ;;
 esac
 
+# Activate the conda env named in env.sh (CLIMX_CONDA_ENV) inside the tmux
+# pane — its shell only has the base hook, and every stage needs `climx`.
+if [ -n "${CLIMX_CONDA_ENV:-}" ]; then
+    CONDA_BASE="${CLIMX_CONDA_BASE:-$HOME/miniforge3}"
+    CMD="source $CONDA_BASE/etc/profile.d/conda.sh && conda activate $CLIMX_CONDA_ENV && $CMD"
+fi
+
 if ! command -v tmux >/dev/null 2>&1; then
     echo "tmux is not installed (it's a system package, not a conda one)."
     echo "Run the stage in the foreground instead:  cd $REPO && $CMD"
