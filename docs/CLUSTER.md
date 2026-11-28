@@ -16,10 +16,12 @@ development keeps working exactly as before (lite pipeline untouched).
 
 | What | Value |
 |---|---|
-| GPUs | 8× NVIDIA A800 (sm_80), CUDA driver 13.0 |
-| Scheduler | none — first-come-first-served; check `nvidia-smi` before launching |
+| GPUs | 8× NVIDIA A800 (sm_80), CUDA driver 13.0 — **shared, first-come-first-served** |
+| GPU rules (TA) | check `nvidia-smi`/`nvitop` before launching, pick a FREE card (never default to GPU 0); **≤2 GPUs per group** (we use 1); idle-GPU processes >48 h get killed |
+| Scheduler | none — you are the scheduler; long jobs MUST run in tmux |
+| Disk quota | **400 GB soft / 500 GB hard per group** (`quota -s`); shared pool 6 TB |
 | Sessions | SSH + tmux (sessions survive SSH drops, NOT reboots) |
-| Disk | ~360 GB total for one full pipeline round (see below) |
+| Account | group account expires **2027-01-18** (competition ends Dec 15) |
 
 Directory layout (everything derives from `CLIMX_DATA_DIR`):
 
@@ -30,6 +32,18 @@ Directory layout (everything derives from `CLIMX_DATA_DIR`):
 | `data/preprocessing_data_full` (`CLIMX_PREPROCESS_DIR_FULL`) | scaling JSON + climatology | ~1 GB |
 | `results/models`, `results/predictions` | checkpoints, 86-year prediction zarr | ~50 GB |
 | `results/logs` | `run.sh` pipe-pane logs (gitignored) | small |
+
+One full round ≈ 334 GB — **fits the 400 GB soft quota but leaves little
+slack**. Free 163 GB any time by deleting the raw files after the cache is
+built (they're only needed again for rebuilds; the 1.4 GB test forcings are
+the only raw file the evaluate still reads):
+
+```bash
+quota -s                                            # always check first
+cd "$CLIMX_DATA_DIR/full/raw" && ls                 # look before deleting
+rm *hist_train_*.nc *train_ssp*.nc                  # keep test_forcings_ssp245.nc
+mamba clean -a                                      # frees the package cache too
+```
 
 Env vars (set in `scripts/cluster/env.sh`; **all are read at
 `import climx_project` time** — `run.sh` sources env.sh first):
@@ -81,7 +95,9 @@ are gitignored), so transfers are cheap.
 Miniforge3 is already installed at `~/miniforge3` (conda 26.9 + mamba 2.9)
 with TUNA channel mirrors in `~/.condarc` and `conda init bash` in
 `~/.bashrc` (mamba 2.x dropped `mamba init` — use `conda init`). The course
-server already presets `PIP_INDEX_URL` to TUNA.
+server already presets `PIP_INDEX_URL` to TUNA. (The TA also documents a
+rootless-podman route with nvidia/cuda images — not needed for this
+pipeline, and container images count toward the same quota.)
 
 ```bash
 cd climx-emulator
@@ -246,6 +262,13 @@ scancel <jobid>                  # stop one
 
 ## 12. Troubleshooting
 
+- **`disk quota exceeded` / `no space left`** → `quota -s`; the cleanup
+  block in §1 frees 163 GB instantly; `du -sh ~/* ~/.cache` to find the rest
+  (conda pkgs cache via `mamba clean -a`, old checkpoints, finished
+  prediction zarrs). Soft quota gives a 7-day grace; the hard 500 GB does not.
+- **GPU taken / my job died** → `nvitop` shows who; idle-GPU processes are
+  cleaned after 48 h (with notice in the class group). Stay within the
+  2-GPU group cap.
 - **`torch.cuda.is_available()` is False** → wrong wheel variant; reinstall
   with the cu129/cu126 index-url, or check `nvidia-smi` for the driver.
 - **hf-mirror stalls** → downloads resume (`-C -`); 3 parallel streams; kill
