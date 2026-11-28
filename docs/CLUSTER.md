@@ -133,10 +133,19 @@ tmux attach -t climx-download            # watch progress
 tail -f results/logs/download.log        # read the log without attaching
 ```
 
-- 3 parallel resumable curls against hf-mirror; each file lands in
-  `CLIMX_FULL_DIR` under its canonical name.
+- All 6 files download in parallel; each splits across 4 connections via
+  `aria2c` (installed in the `climx` env; plain `curl -4 -C -` fallback when
+  absent). hf-mirror throttles per-connection and per-host (~10 MB/s
+  aggregate measured) — expect ~4-6 h for the full 164 GB.
+- **aria2 preallocates**: `ls`/`du` show the FULL size from the start — read
+  the log's `[#xxxx 12GiB/30GiB(40%) ...]` lines (or `tail -f
+  results/logs/download.log`) for real progress.
 - **Resume**: kill it any time (even `tmux kill-session -t climx-download`);
-  rerunning continues partial files (`curl -C -`). Try this once on purpose.
+  rerunning continues partial files. Try this once on purpose.
+- Do NOT try the Kaggle API route for bulk data: downloads from kaggle.com
+  to this cluster are throttled to ~25 KB/s (measured Nov 2026). The team's
+  private 171 GB mirror `dtdoww/climx-full-resolution-data` exists for
+  Kaggle-notebook use only.
 - Verify: `bash scripts/cluster/run.sh check` — six files, ~30 GB each,
   192×288 grids (a truncated file fails the grid open and is reported).
 
