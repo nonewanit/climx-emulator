@@ -18,6 +18,7 @@ import numpy as np
 import torch
 import xarray as xr
 
+from . import paths
 from .cacheio import zarr_fp16_encoding
 
 log = logging.getLogger(__name__)
@@ -127,7 +128,9 @@ def evaluate_pass1(emulator, raw_test: Path, metadata, pred_path: Path,
     monthly = {v: ds[v].isel(forcing_scenario=0).values for v in AEROSOLS if v in ds}
     yearly = {v: ds[v].isel(forcing_scenario=0).values for v in GHG if v in ds}
 
-    stage_path = Path("/tmp/pred_stage.zarr")
+    # Persistent stage (not /tmp): survives restarts, so the 86-year predict
+    # loop can resume after a crash instead of re-predicting from scratch.
+    stage_path = paths.RUNS_DIR / "pred_stage.zarr"
     reuse_stage = stage_path.exists() and (stage_path / "zarr.json").exists()
     if reuse_stage:
         log.info("stage exists — reusing it (skipping the predict loop)")

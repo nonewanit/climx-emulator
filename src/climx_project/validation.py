@@ -160,7 +160,14 @@ def upscale(indices_ds: xr.Dataset) -> xr.Dataset:
     fill_value='extrapolate' is mandatory: the full grid extends beyond the
     coarse grid bounds and xarray would otherwise inject edge NaNs, which the
     scorer rejects (and the parquet writer silently zero-fills).
+
+    Native 192x288 data (full-resolution pipeline) passes through unchanged —
+    interp onto an identical grid would only waste time and reorder
+    coordinates.
     """
+    if indices_ds.sizes.get("lat") == 192 and indices_ds.sizes.get("lon") == 288:
+        return indices_ds.sortby("lat").sortby("lon")
+
     from src.utils.original_data_values import LAT, LON
 
     lat = np.asarray(LAT, dtype=float)

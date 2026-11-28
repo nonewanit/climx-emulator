@@ -10,9 +10,11 @@ Two download routes:
   HF_ENDPOINT=https://hf-mirror.com (huggingface.co is blocked on this network).
 
 CLI:
-    python -m climx_project.data download   # download the Kaggle bundle
-    python -m climx_project.data map-lite   # raw/ -> lite/ hardlinks + report
-    python -m climx_project.data check      # verify the lite layout
+    python -m climx_project.data download       # download the Kaggle bundle
+    python -m climx_project.data map-lite       # raw/ -> lite/ hardlinks + report
+    python -m climx_project.data check          # verify the lite layout
+    python -m climx_project.data download-full  # full 192x288 tier (~164 GB)
+    python -m climx_project.data check-full     # verify the full layout
 """
 
 import argparse
@@ -110,25 +112,35 @@ HF_LITE_FILES = (
 )
 
 
-def download_hf_lite() -> None:
-    """Fallback route: plain curl -4 against the HF mirror.
+def _curl_download(url: str, target: Path, min_bytes: int, retries: int = 5) -> None:
+    """Resumable curl -4 download; skips targets that already reached min_bytes.
 
-    huggingface_hub's HTTP client prefers IPv6, which this machine cannot
-    route — curl -4 forces IPv4. Resumable (-C -) and idempotent.
+    huggingface_hub's HTTP client prefers IPv6, which machines on this network
+    cannot route — curl -4 forces IPv4. `-C -` resumes partial files;
+    --retry-all-errors survives mid-transfer stalls. Idempotent: a target at
+    or above min_bytes is left alone (so size check failures call this again
+    after unlink(), never on their own).
     """
+    if target.exists() and target.stat().st_size >= min_bytes:
+        logger.info("Already present: %s (%.1f GB)", target.name, target.stat().st_size / 1e9)
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    cmd = ["curl", "-4", "-L", "-C", "-", "--retry-all-errors", "--retry", str(retries),
+           "--connect-timeout", "20", "-o", str(target), url]
+    logger.info("Downloading %s ...", target.name)
+    result = subprocess.run(cmd)
+    if result.returncode != 0 or not target.exists() or target.stat().st_size < min_bytes:
+        raise RuntimeError(
+            f"Download failed for {target.name} (curl exit {result.returncode}, "
+            f"{target.stat().st_size if target.exists() else 0} bytes)")
+
+
+def download_hf_lite() -> None:
+    """Fallback route: plain curl -4 against the HF mirror (resumable, idempotent)."""
     paths.LITE_DIR.mkdir(parents=True, exist_ok=True)
     for name in HF_LITE_FILES:
-        target = paths.LITE_DIR / name
-        if target.exists() and target.stat().st_size > 0:
-            logger.info("Already present: %s", name)
-            continue
-        url = f"{HF_MIRROR}/datasets/{HF_REPO}/resolve/main/lite/{name}"
-        cmd = ["curl", "-4", "-L", "-C", "-", "--retry", "3",
-               "--connect-timeout", "20", "-o", str(target), url]
-        logger.info("Downloading %s ...", name)
-        result = subprocess.run(cmd)
-        if result.returncode != 0 or not target.exists() or target.stat().st_size == 0:
-            raise RuntimeError(f"Download failed for {name} (curl exit {result.returncode})")
+        _curl_download(f"{HF_MIRROR}/datasets/{HF_REPO}/resolve/main/lite/{name}",
+                       paths.LITE_DIR / name, min_bytes=1)
     logger.info("Lite download complete.")
 
 
@@ -141,9 +153,9 @@ def _nc_candidates() -> list[Path]:
     """
     if not paths.DATA_DIR.exists():
         return []
-    excluded = paths.PREPROCESSING_DIR.resolve()
+    excluded = (paths.PREPROCESSING_DIR.resolve(), paths.FULL_DIR.resolve())
     return sorted(p for p in paths.DATA_DIR.rglob("*.nc")
-                  if not p.is_relative_to(excluded))
+                  if not any(p.is_relative_to(e) for e in excluded))
 
 
 def _grid_is_lite(path: Path) -> bool:
@@ -314,24 +326,26 @@ def open_full_datasets(*, hist_days: int | None = None, train_days: int | None =
     return type("FullDatasets", (), {"hist": hist, "train": train, "test_forcings": test})()
 
 
-def open_full_datasets_local(root: "str | Path", *, hist_days: int | None = None,
+def open_full_datasets_local(root: "str | Path | None" = None, *, hist_days: int | None = None,
                              train_days: int | None = None, test_days: int | None = None,
                              chunks: dict | None = None,
                              scenarios: tuple[str, ...] = ("ssp126", "ssp370", "ssp585")) -> object:
     """Open the full-resolution NetCDFs from a LOCAL directory.
 
-    Use with the Kaggle dataset input `dtdoww/climx-full-resolution-data`
-    (mount: /kaggle/input/datasets/dtdoww/climx-full-resolution-data) — the
-    complete full tier (hist 1850-2014, train 2015-2100 x 3 scenarios,
-    SSP2-4.5 test forcings) on local disk. No HF streaming: reads are
-    ~1 GB/s, so preprocessing and training I/O stop being the bottleneck.
+    Defaults to paths.FULL_DIR (env CLIMX_FULL_DIR, populated by
+    `python -m climx_project.data download-full`). Also works with the Kaggle
+    dataset input `dtdoww/climx-full-resolution-data` (mount:
+    /kaggle/input/datasets/dtdoww/climx-full-resolution-data) — the complete
+    full tier (hist 1850-2014, train 2015-2100 x 3 scenarios, SSP2-4.5 test
+    forcings) on local disk. No HF streaming: reads are ~1 GB/s, so
+    preprocessing and training I/O stop being the bottleneck.
 
     Same structure and conventions as open_full_datasets (scenarios along a
     new forcing_scenario dim, hist along time).
     """
     import xarray as xr
 
-    root = Path(root)
+    root = Path(root) if root is not None else paths.FULL_DIR
 
     def open_one(suffix: str, n_days: int | None):
         path = root / f"{FULL_PREFIX}{suffix}.nc"
@@ -350,6 +364,95 @@ def open_full_datasets_local(root: "str | Path", *, hist_days: int | None = None
     test = open_one("test_forcings_ssp245", test_days)
 
     return type("FullDatasets", (), {"hist": hist, "train": train, "test_forcings": test})()
+
+
+# --- Full-resolution acquisition (cluster pipeline) -------------------------
+# The 6 canonical files the full pipeline consumes (verified sizes on
+# hf-mirror; total ~164 GB). forcings_all.nc (~6.5 GB, native forcing tables)
+# is NOT needed — daily_forcings() upsamples from the per-file tables.
+FULL_FILES = (
+    "hist_train_1850_1931",
+    "hist_train_1932_2014",
+    "train_ssp126",
+    "train_ssp370",
+    "train_ssp585",
+    "test_forcings_ssp245",
+)
+# Sizes verified against the HF file listing (2026-11-28); generous floors
+# catch silently-truncated transfers.
+FULL_MIN_BYTES = {
+    "hist_train_1850_1931": 30_000_000_000,
+    "hist_train_1932_2014": 30_000_000_000,
+    "train_ssp126": 30_000_000_000,
+    "train_ssp370": 30_000_000_000,
+    "train_ssp585": 30_000_000_000,
+    "test_forcings_ssp245": 1_000_000_000,
+}
+
+
+def _full_path(logical: str) -> Path:
+    return paths.FULL_DIR / f"{FULL_PREFIX}{logical}.nc"
+
+
+def _grid_is_full(path: Path) -> bool:
+    """True if the file's lat/lon grid is the native 192x288 full grid."""
+    try:
+        with xr.open_dataset(path, engine="h5netcdf") as ds:
+            return ds.sizes.get("lat", 0) == 192 and ds.sizes.get("lon", 0) == 288
+    except Exception as e:  # best effort — a truncated NetCDF fails to open
+        logger.warning("Could not inspect %s: %s", path, e)
+        return False
+
+
+def download_full(files: tuple[str, ...] = FULL_FILES, jobs: int = 3,
+                  force: bool = False) -> None:
+    """Download the full-resolution (192x288, ~164 GB) NetCDFs from the HF mirror.
+
+    Writes files under paths.FULL_DIR (env CLIMX_FULL_DIR) with canonical
+    names. Parallel resumable curls (each -C - individually); rerunning after
+    an interrupt continues where it left off. `force` unlinks existing files
+    first (use when a too-large-but-corrupt file defeats the size check).
+    """
+    import concurrent.futures
+
+    def one(logical: str) -> None:
+        target = _full_path(logical)
+        if force and target.exists():
+            target.unlink()
+            logger.info("Removed %s (--force)", target.name)
+        _curl_download(f"{HF_MIRROR}/datasets/{HF_REPO}/resolve/main/full/"
+                       f"{FULL_PREFIX}{logical}.nc",
+                       target, min_bytes=FULL_MIN_BYTES[logical])
+
+    logger.info("Downloading %d full files into %s (%d parallel streams)",
+                len(files), paths.FULL_DIR, jobs)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+        list(pool.map(one, files))
+    logger.info("Full download complete. Run `python -m climx_project.data check-full`.")
+
+
+def check_full_files() -> dict[str, int]:
+    """Verify paths.FULL_DIR has all six files with 192x288 grids.
+
+    Returns {filename: bytes}. The grid open also catches truncated transfers
+    that slipped past the byte-size floor.
+    """
+    problems = []
+    sizes: dict[str, int] = {}
+    for logical in FULL_FILES:
+        path = _full_path(logical)
+        if not path.exists():
+            problems.append(f"missing {path.name}")
+            continue
+        size = path.stat().st_size
+        sizes[path.name] = size
+        if size < FULL_MIN_BYTES[logical]:
+            problems.append(f"{path.name}: {size} bytes < expected ~{FULL_MIN_BYTES[logical]}")
+        elif not _grid_is_full(path):
+            problems.append(f"{path.name}: not a 192x288 grid (truncated?)")
+    if problems:
+        raise RuntimeError("Full data check failed:\n  " + "\n  ".join(problems))
+    return sizes
 
 
 def daily_forcings(ds: "xr.Dataset") -> "xr.Dataset":
@@ -431,12 +534,17 @@ def daily_forcings(ds: "xr.Dataset") -> "xr.Dataset":
 
 def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
-    parser = argparse.ArgumentParser(description="Lite dataset management")
+    parser = argparse.ArgumentParser(description="ClimX dataset management (lite + full)")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("download", help="download the Kaggle competition data bundle and extract it into data/raw/")
     sub.add_parser("download-hf", help="fallback: download lite/ from the HF mirror")
     sub.add_parser("map-lite", help="hardlink raw bundle files into data/lite/")
     sub.add_parser("check", help="verify the data/lite/ layout")
+    p = sub.add_parser("download-full", help="download the full-resolution (192x288, ~164 GB) files from the HF mirror into CLIMX_FULL_DIR")
+    p.add_argument("--files", nargs="*", default=None, help="logical names to download (default: all six)")
+    p.add_argument("--jobs", type=int, default=3, help="parallel download streams (default: 3)")
+    p.add_argument("--force", action="store_true", help="unlink existing files before downloading")
+    sub.add_parser("check-full", help="verify the full-resolution layout (sizes + 192x288 grids)")
     args = parser.parse_args(argv)
 
     if args.cmd == "download":
@@ -454,6 +562,15 @@ def main(argv: list[str] | None = None) -> None:
         for name, size in sizes.items():
             print(f"{name}: {size / 1e6:.1f} MB")
         print(f"total: {total / 1e6:.1f} MB — OK")
+    elif args.cmd == "download-full":
+        files = tuple(args.files) if args.files else FULL_FILES
+        download_full(files, jobs=args.jobs, force=args.force)
+    elif args.cmd == "check-full":
+        sizes = check_full_files()
+        total = sum(sizes.values())
+        for name, size in sizes.items():
+            print(f"{name}: {size / 1e9:.2f} GB")
+        print(f"total: {total / 1e9:.2f} GB — OK")
 
 
 if __name__ == "__main__":

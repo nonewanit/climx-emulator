@@ -1,7 +1,7 @@
 # One command per pipeline stage. Run everything from the repo root with the
 # `climx` conda env active.
 
-.PHONY: data preprocess climatology lps ffnn worldmodel holdout all verify submit
+.PHONY: data preprocess climatology lps ffnn worldmodel holdout all verify submit cluster-%
 
 # Download the Kaggle bundle and map it into data/lite/
 data:
@@ -44,6 +44,11 @@ submit:
 sync-tb:
 	@rsync -a --delete results/runs/tensorboard/ monitoring/tensorboard/ 2>/dev/null || cp -r results/runs/tensorboard/* monitoring/tensorboard/
 	@echo "synced -> monitoring/tensorboard/ (commit + push to share)"
+
+# Cluster (see docs/CLUSTER.md): one tmux-backed stage per target.
+# make cluster-train ARGS="--epochs 5"  passes extra args through.
+cluster-%:
+	@bash scripts/cluster/run.sh $* $(ARGS)
 
 # Headless Kaggle GPU runs (launch from this terminal, no browser).
 kaggle-push:

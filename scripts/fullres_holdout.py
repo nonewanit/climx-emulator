@@ -1,7 +1,9 @@
 """Full-res LOCAL holdout: ssp370 2081-2100, scored with the official rnNSE.
 
-Uses ONLY attached cache data (X stores for inputs read from the mount,
-reversed y stores as GT, hist from the extras mount) — no raw downloads.
+Uses ONLY cache data (X stores for inputs, reversed y stores as GT, hist
+window) — no raw downloads. On the cluster the stores live in
+CLIMX_CACHE_DIR (default data/full_cache); on Kaggle they come from the
+attached cache datasets' mounts.
 Predicts with the saved model, reverses with the exact pass-1 formulas
 (log cap -3, fp16 store), then runs the same index -> format -> upscale ->
 rnNSE chain as the submission — but on a scenario the model TRAINED on.
@@ -11,6 +13,7 @@ Reading the score:
   bad here too           -> undertraining / model problem (more epochs, LR)
 
 Run:  %run scripts/fullres_holdout.py [--model <path>] [--years 2081,2100]
+      (cluster: bash scripts/cluster/run.sh holdout)
 """
 import argparse
 import json
@@ -25,6 +28,7 @@ import zarr
 
 import climx_project  # noqa: F401
 from climx_project import paths, validation
+from climx_project.cachebuild import open_hist_from_cache
 from climx_project.fullres_eval import compute_indices_eagerly, open_hist_from_mount
 from climx_project.models.unet import UNetEmulator
 
@@ -33,25 +37,32 @@ log = logging.getLogger("fullres_holdout")
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("huggingface_hub").setLevel(logging.WARNING)
 
-CACHE_DIR = Path(os.environ.get("CLIMX_CACHE_DIR", "/tmp/full_cache"))
-SCALING_JSON = paths.PREPROCESSING_DIR / "scaling_parameters_full.json"
+CACHE_DIR = paths.CACHE_DIR
+SCALING_JSON = paths.SCALING_PARAMS_FULL
 BUNDLED = paths.PROJECT_ROOT / "assets" / "fullres_scaling_parameters.json"
-MODEL = Path("/kaggle/input/datasets/nonewanitchollakit/full-unet-weight/full_unet.pt")
+MODEL = paths.MODELS_DIR / "full_unet.pt"
 INDEX_VARS = ["tas", "tasmax", "tasmin", "pr"]   # the 15 indices only need these
 TIME_CHUNK = 256
 
 
 def find_mount_dirs():
-    return [d for d in os.environ.get("CLIMX_CACHE_INPUT_DIRS", "").split(":") if d]
+    mounts = [d for d in os.environ.get("CLIMX_CACHE_INPUT_DIRS", "").split(":") if d]
+    if not mounts and list(CACHE_DIR.glob("X_*.zarr")):
+        mounts = [str(CACHE_DIR)]  # cluster default: stores already local
+    return mounts
 
 
 def open_pkg_store(mounts, name: str, cache_dir: Path):
-    """Open <name>.zarr.zarrpkg from the mount — directly through zarr's
-    ZipStore (reads stream sequentially through the zip, no ~24 GB
+    """Open the <name> cache store — a plain .zarr dir on the cluster, or a
+    <name>.zarr.zarrpkg from the mount on Kaggle (directly through zarr's
+    ZipStore: reads stream sequentially through the zip, no ~24 GB
     extraction). Packages whose chunked writers omitted the root group
     metadata fall back to extract+repair in cache_dir (the same repair
     copy_datasets_to_cache does)."""
     for d in mounts:
+        plain = Path(d) / f"{name}.zarr"
+        if plain.is_dir():
+            return zarr.open_group(str(plain), mode="r")
         p = Path(d) / f"{name}.zarr.zarrpkg"
         if not p.is_file():
             continue
@@ -74,7 +85,7 @@ def open_pkg_store(mounts, name: str, cache_dir: Path):
                 (dst / "zarr.json").write_text(json.dumps(
                     {"zarr_format": 3, "node_type": "group", "attributes": {}}))
         return zarr.open_group(str(dst), mode="r")
-    raise FileNotFoundError(f"{name}.zarr.zarrpkg not found in {mounts}")
+    raise FileNotFoundError(f"{name}.zarr (or .zarr.zarrpkg) not found in {mounts}")
 
 
 def read_time_coord(g):
@@ -126,15 +137,15 @@ def main():
         emulator.model = UNetModule.load_from_checkpoint(args.model)
         names = None
         for d in mounts:
-            pkgs = sorted(Path(d).glob("X_*_ssp370.zarr.zarrpkg"))
-            if pkgs:
+            stores = sorted(Path(d).glob("X_*_ssp370.zarr*"))
+            if stores:
                 names = [p.name.split("_", 1)[1].rsplit("_", 1)[0]
-                         for p in pkgs]
+                         for p in stores]
                 break
         if not names:
             raise FileNotFoundError(
-                "no X_*_ssp370.zarr.zarrpkg packages in the mounts — cannot "
-                "derive the channel order for this checkpoint")
+                "no X_*_ssp370 stores in the mounts — cannot derive the "
+                "channel order for this checkpoint")
         emulator.feature_vars = names
         emulator.target_vars = list(TARGET_VARIABLE_ORDER)
     else:
@@ -253,7 +264,9 @@ def main():
         log.warning("trend check failed (non-fatal): %r", e)
 
     # ---------- indices (the patched SELECTED_INDICES) ----------
-    hist = open_hist_from_mount(mounts, CACHE_DIR)
+    hist = (open_hist_from_cache(CACHE_DIR)
+            if list(CACHE_DIR.glob("hist_*.zarr"))
+            else open_hist_from_mount(mounts, CACHE_DIR))
     pred_idx = compute_indices_eagerly(
         validation.compute_gt_indices(pred_ds, hist))
     gt_idx = compute_indices_eagerly(

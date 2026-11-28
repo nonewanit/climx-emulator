@@ -1,4 +1,4 @@
-"""Train/eval preprocessing consistency check — %run in the Kaggle notebook.
+"""Train/eval preprocessing consistency check — Kaggle notebook or cluster.
 
 Builds the model inputs for two sample years (2015, 2060) from the raw
 ssp245 test forcings through BOTH pipelines and compares channel by channel:
@@ -13,7 +13,7 @@ A channel differing beyond fp noise (|diff| > 1e-2) means the model sees
 different inputs at predict time than it trained on — that would explain a
 bad LB score no matter how many epochs you train.
 
-Run:  %run scripts/check_preprocess.py [--years 2015,2060]
+Run:  python scripts/check_preprocess.py [--years 2015,2060]   (notebooks: %run)
 """
 import argparse
 import json
@@ -34,25 +34,23 @@ log = logging.getLogger("check_preprocess")
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("huggingface_hub").setLevel(logging.WARNING)
 
-RAW = Path("/tmp/raw_full/NorESM2-MM_r1i1p1f1_with_forcing_test_forcings_ssp245.nc")
-SCALING_JSON = paths.PREPROCESSING_DIR / "scaling_parameters_full.json"
+TEST_NAME = "NorESM2-MM_r1i1p1f1_with_forcing_test_forcings_ssp245.nc"
+RAW = (paths.FULL_DIR / TEST_NAME
+       if (paths.FULL_DIR / TEST_NAME).exists()
+       else Path("/tmp/raw_full") / TEST_NAME)  # Kaggle legacy
+SCALING_JSON = paths.SCALING_PARAMS_FULL
 BUNDLED = paths.PROJECT_ROOT / "assets" / "fullres_scaling_parameters.json"
-MODEL = Path("/kaggle/input/datasets/nonewanitchollakit/full-unet-weight/full_unet.pt")
+MODEL = paths.MODELS_DIR / "full_unet.pt"
 CHUNKS = {"time": 512, "time_month": 24, "time_year": -1, "lat": -1, "lon": -1}
 
 
 def ensure_raw() -> None:
     if RAW.exists():
         return
-    from huggingface_hub import hf_hub_download
-    import shutil
-    log.info("downloading raw test forcings (1.4 GB) ...")
-    p = hf_hub_download(
-        repo_id="isp-uv-es/ClimX", repo_type="dataset",
-        filename="full/NorESM2-MM_r1i1p1f1_with_forcing_test_forcings_ssp245.nc",
-        local_dir=str(Path("/tmp/hf_tmp")))
-    RAW.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(p, RAW)
+    from climx_project.data import HF_MIRROR, HF_REPO, _curl_download
+    log.info("downloading raw test forcings (1.4 GB) from the HF mirror ...")
+    _curl_download(f"{HF_MIRROR}/datasets/{HF_REPO}/resolve/main/full/{TEST_NAME}",
+                   RAW, min_bytes=1_000_000_000)
 
 
 def starter_side(ds: xr.Dataset, year: int, sc: dict) -> dict:
@@ -124,16 +122,18 @@ def main():
     sc = json.load(open(SCALING_JSON))["scaling_params"]
 
     # Feature order: the cache fit derives it from sorted X_*_<scenario>
-    # store names, so the mount packages ARE the ground truth (the channel
+    # store names, so the cache stores ARE the ground truth (the channel
     # order is a property of the cache, not of the weights). Fall back to
-    # loading the saved model only when no mounts are attached.
+    # loading the saved model only when no stores are attached.
     mounts = [d for d in os.environ.get("CLIMX_CACHE_INPUT_DIRS", "").split(":") if d]
+    if not mounts and list(paths.CACHE_DIR.glob("X_*.zarr")):
+        mounts = [str(paths.CACHE_DIR)]  # cluster default: stores already local
     feature_order = None
     for d in mounts:
-        pkgs = sorted(Path(d).glob("X_*_ssp370.zarr.zarrpkg"))
-        if pkgs:
+        stores = sorted(Path(d).glob("X_*_ssp370.zarr*"))
+        if stores:
             feature_order = [p.name.split("_", 1)[1].rsplit("_", 1)[0]
-                             for p in pkgs]
+                             for p in stores]
             break
     if feature_order is None:
         emulator = UNetEmulator(dict(

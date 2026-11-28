@@ -1,0 +1,11 @@
+# Full-resolution dataset settings (192x288 grid, ~164 GB raw; see docs/CLUSTER.md).
+#
+# NOTE: train.py (the Hydra lite pipeline) refuses `data=full` with a
+# NotImplementedError — full-res training runs via scripts/fullres_train.py
+# against the fp16+zstd cache built by scripts/full_cache.py --no-upload.
+# This config exists so `python train.py data=full ... --cfg job` resolves and
+# documents the full-data defaults in one place.
+version: full
+raw_chunks: {time: 365, time_month: 24, time_year: -1, lat: -1, lon: -1}
+scenarios: [ssp126, ssp370, ssp585]
+target_variables: [huss, pr, psl, sfcWind, tas, tasmax, tasmin]

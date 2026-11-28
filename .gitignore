@@ -8,8 +8,12 @@
 /results/models/
 /results/submissions/
 /results/visualizations/
+/results/logs/
 /outputs/
 /lightning_logs/
+
+# Cluster machine-specific setup (copy from env.sh.example)
+/scripts/cluster/env.sh
 
 # Python
 __pycache__/

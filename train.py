@@ -33,6 +33,14 @@ def main(cfg: DictConfig) -> None:
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     ensure_dirs()
 
+    version = cfg.data.get("version", "lite")
+    if version != "lite":
+        raise NotImplementedError(
+            f"train.py (Hydra) is lite-scale only (got data.version={version!r}). "
+            "Full-res training runs via scripts/fullres_train.py against the "
+            "fp16+zstd cache built by scripts/full_cache.py --no-upload; "
+            "see docs/CLUSTER.md.")
+
     dataset = cdata.open_datasets(chunks=cfg.data.raw_chunks)
     preprocessed = preprocess.load_preprocessed()
 

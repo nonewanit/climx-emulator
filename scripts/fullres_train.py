@@ -1,16 +1,19 @@
-"""Full-res U-Net TRAINING — Kaggle GPU session.
+"""Full-res U-Net TRAINING — cluster (default) or Kaggle GPU session.
 
 TWO MODES:
-  1. Default (build-in-session): attach the raw input dataset
-     `dtdoww/climx-full-resolution-data` and the whole cache is built in
-     /tmp first (~2-5 h on the slow input mount).
-  2. --from-cache (recommended): attach the PRIVATE cache datasets built by
-     scripts/full_cache.py (CPU session) and set CLIMX_CACHE_INPUT_DIRS to
-     their mount dirs (colon-separated). The files are plain-copied to /tmp
-     (~30-40 min at the mount's sequential speed) and no slow reads or
-     re-preprocessing happen. The raw 171 GB input is NOT needed.
+  1. Default (build-in-session): raw files come from CLIMX_FULL_DIR
+     (populated by `python -m climx_project.data download-full`; on Kaggle
+     from the attached input dataset `dtdoww/climx-full-resolution-data` with
+     --download-missing) and the whole cache is built first (~2-5 h).
+  2. --from-cache (recommended): use the cache built by
+     scripts/full_cache.py. On the cluster the stores already live in
+     CLIMX_CACHE_DIR (no copy); on Kaggle set CLIMX_CACHE_INPUT_DIRS to the
+     attached private-dataset mount dirs (colon-separated) and the files are
+     plain-copied to /tmp (~30-40 min). The raw 171 GB input is NOT needed
+     except the 1.4 GB test forcings for the evaluate.
 
 Run:  %run scripts/fullres_train.py [--subsample 3] [--epochs 2] [--batch 16]
+      (cluster: bash scripts/cluster/run.sh train --epochs 5)
 """
 
 import argparse
@@ -27,9 +30,12 @@ import xarray as xr
 import climx_project  # noqa: F401  (vendor + env + compat patches)
 from climx_project import paths, submission
 from climx_project.cachebuild import (
-    copy_datasets_to_cache, open_hist_from_cache, write_cache_x, write_cache_y)
+    copy_datasets_to_cache, open_hist_from_cache, write_cache_x, write_cache_y,
+    write_hist_window)
 from climx_project.cacheio import zarr_fp16_encoding
-from climx_project.data import daily_forcings, open_full_datasets_local
+from climx_project.data import (
+    FULL_PREFIX, HF_MIRROR, HF_REPO, _curl_download, daily_forcings,
+    open_full_datasets_local)
 from climx_project.models.unet import UNetEmulator
 from climx_project.runners.base import set_seed
 from src.data_preprocessing.preprocessing import preprocess_train
@@ -39,15 +45,17 @@ log = logging.getLogger("fullres_train")
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("huggingface_hub").setLevel(logging.WARNING)
 
-# NOTE: paths.PREPROCESSING_DIR was resolved at import time — the small
-# artifacts (scaling JSON, mode marker) land in the repo's data/ dir inside
-# /kaggle/working, which persists across sessions of the notebook.
-CACHE_DIR = Path(os.environ.get("CLIMX_CACHE_DIR", "/tmp/full_cache"))
-SCALING_JSON = paths.PREPROCESSING_DIR / "scaling_parameters_full.json"
-CLIMATOLOGY = paths.PREPROCESSING_DIR / "climatology_full.nc"
-MODE_MARKER = paths.PREPROCESSING_DIR / "stationarization_mode.txt"
+CACHE_DIR = paths.CACHE_DIR
+SCALING_JSON = paths.SCALING_PARAMS_FULL
+CLIMATOLOGY = paths.CLIMATOLOGY_FULL
+MODE_MARKER = paths.MODE_MARKER_FULL
 BUNDLED_SCALING = paths.PROJECT_ROOT / "assets" / "fullres_scaling_parameters.json"
 SCENARIOS = ["ssp126", "ssp370", "ssp585"]
+RAW_TMP = Path(os.environ.get("CLIMX_RAW_TMP_DIR", "/tmp/raw_full"))  # Kaggle legacy
+MODEL_PATH = paths.MODELS_DIR / "full_unet"           # Lightning checkpoints
+EMULATOR_PT = paths.MODELS_DIR / "full_unet.pt"       # emulator.save() artifact
+PRED_PATH = paths.PREDICTIONS_DIR / "full_unet_predictions.zarr"
+EVAL_JSON = paths.INDICES_DIR / "full_unet_evaluation.json"
 
 _CHUNKS = {"time": 365, "time_month": 24, "time_year": -1, "lat": -1, "lon": -1}
 _HIST_CHUNKS = {"time": 3650, "time_month": 24, "time_year": -1, "lat": -1, "lon": -1}
@@ -66,17 +74,29 @@ def stage(name, fn):
 
 
 def find_full_dir() -> Path:
+    """Raw full-data directory: CLIMX_FULL_DIR > Kaggle mount > paths.FULL_DIR.
+
+    Never globs /kaggle/input unless it exists (it raises off-Kaggle; the old
+    eager-default bug made this function run even when CLIMX_FULL_DIR was set).
+    """
     import pathlib
-    default = Path("/kaggle/input/datasets/dtdoww/climx-full-resolution-data")
+    env = os.environ.get("CLIMX_FULL_DIR")
+    if env:
+        return Path(env)
+    kaggle_root = pathlib.Path("/kaggle/input")
+    default = kaggle_root / "datasets/dtdoww/climx-full-resolution-data"
     if default.is_dir():
         return default
-    hits = list(pathlib.Path("/kaggle/input").rglob(
-        "NorESM2-MM_r1i1p1f1_with_forcing_train_ssp126.nc"))
-    if not hits:
+    if kaggle_root.is_dir():
+        hits = list(kaggle_root.rglob(f"{FULL_PREFIX}train_ssp126.nc"))
+        if hits:
+            return hits[0].parent
+    if not any(paths.FULL_DIR.glob("*.nc")):
         raise FileNotFoundError(
-            "full-res files not found under /kaggle/input — attach the dataset "
-            "dtdoww/climx-full-resolution-data as a notebook input.")
-    return hits[0].parent
+            f"full-res files not found in {paths.FULL_DIR} — run "
+            "`python -m climx_project.data download-full` (or set "
+            "CLIMX_FULL_DIR to a directory holding the six 192x288 NetCDFs).")
+    return paths.FULL_DIR
 
 
 def main():
@@ -107,7 +127,7 @@ def main():
     ap.add_argument("--patience", type=int, default=8,
                     help="early-stopping patience on val_loss (the default 3 "
                          "stops long runs before the variance opens up)")
-    ap.add_argument("--logger", default="wandb",
+    ap.add_argument("--logger", default="tensorboard",
                     choices=("wandb", "tensorboard", "none"),
                     help="training logger backend; wandb needs WANDB_API_KEY "
                          "in the environment (Kaggle notebook Secret), and "
@@ -116,14 +136,30 @@ def main():
     ap.add_argument("--wandb-entity",
                     default=os.environ.get("WANDB_ENTITY",
                                            "nonewanit-tsinghua-university"))
+    ap.add_argument("--download-missing", action="store_true",
+                    help="download raw files missing from CLIMX_FULL_DIR from "
+                         "the HF mirror (Kaggle legacy; on the cluster prefer "
+                         "`python -m climx_project.data download-full`)")
+    ap.add_argument("--build-x-test", action="store_true",
+                    help="build X_test.nc (~35 GB, ~1 h) in build mode — "
+                         "never consumed by the evaluate (it re-preprocesses "
+                         "test forcings chunk-wise), so off by default")
+    ap.add_argument("--free-cache-after-train", action="store_true",
+                    help="delete X_*/y_* scenario stores after fit (Kaggle's "
+                         "storage-quota workaround; off on the cluster so the "
+                         "cache survives for holdout/finetune)")
     args = ap.parse_args()
 
     paths.ensure_dirs()
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    log.info("disk:\n%s", subprocess.run(["df", "-h", "/tmp", "/kaggle/working"],
+    full_dir = find_full_dir()
+    log.info("full-res data dir: %s", full_dir)
+    log.info("disk:\n%s", subprocess.run(["df", "-h", str(CACHE_DIR), str(full_dir)],
                                          capture_output=True, text=True).stdout)
 
     from_cache_dirs = [d for d in os.environ.get("CLIMX_CACHE_INPUT_DIRS", "").split(":") if d]
+    if not from_cache_dirs and list(CACHE_DIR.glob("X_*.zarr")):
+        from_cache_dirs = [str(CACHE_DIR)]  # cluster default: stores already local
     train_scenarios = [x.strip() for x in args.scenarios.split(",") if x.strip()]
     mode = "none"
 
@@ -136,18 +172,21 @@ def main():
         }
 
     if from_cache_dirs:
-        # ---------- from-cache mode: copy attached datasets, no slow reads ----------
+        # ---------- from-cache mode: use prebuilt stores, no slow reads ----------
         log.info("from-cache mode: %s", from_cache_dirs)
         if not SCALING_JSON.exists() and BUNDLED_SCALING.exists():
             SCALING_JSON.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(BUNDLED_SCALING, SCALING_JSON)
             MODE_MARKER.write_text("none")
-        # The evaluate needs: the raw test forcings (1.4 GB, via HF) and the
-        # hist window (read from the mount on demand). X_test.nc and the
+        # The evaluate needs: the raw test forcings (1.4 GB, from
+        # CLIMX_FULL_DIR) and the hist window (from the local stores, or
+        # extracted from the mount packages on Kaggle). X_test.nc and the
         # hist packages are NOT copied: the 86-year submission makes the
         # preprocessed X_test ~152 GB, so the forcings are transformed
         # lazily per predict chunk instead.
-        if args.load_model and not args.finetune:
+        if from_cache_dirs == [str(CACHE_DIR)]:
+            log.info("cache stores already local in %s — skipping copy", CACHE_DIR)
+        elif args.load_model and not args.finetune:
             stage("copy cache datasets to /tmp",
                   lambda: copy_datasets_to_cache(from_cache_dirs, CACHE_DIR,
                                                  only_scenarios=[],
@@ -161,31 +200,30 @@ def main():
         ds = None
     else:
         # ---------- build-in-session mode ----------
-        # Download the raw files via HF (measured ~62 MB/s on Kaggle) into
-        # /tmp so every read after is local disk. This is the ONE-SHOT Phase B
-        # path: one notebook, one 9 h session, no datasets, no uploads.
-        mount_dir = Path(os.environ.get("CLIMX_FULL_DIR", str(find_full_dir())))
-        RAW_TMP = Path("/tmp/raw_full")
-        RAW_TMP.mkdir(parents=True, exist_ok=True)
-        PREFIX = "NorESM2-MM_r1i1p1f1_with_forcing_"
-        for n in ("hist_train_1850_1931", "hist_train_1932_2014",
-                  "train_ssp126", "train_ssp370", "train_ssp585",
-                  "test_forcings_ssp245"):
-            dst = RAW_TMP / f"{PREFIX}{n}.nc"
-            if dst.exists() and dst.stat().st_size > 1e9:
-                continue
-            try:
-                from huggingface_hub import hf_hub_download
-                log.info("hf download %s", f"{PREFIX}{n}.nc")
-                p = hf_hub_download(
-                    repo_id="isp-uv-es/ClimX", repo_type="dataset",
-                    filename=f"full/{PREFIX}{n}.nc",
-                    local_dir=str(Path("/tmp/hf_tmp")))
-                shutil.move(p, dst)
-            except Exception as e:
-                log.warning("hf download failed (%s) — mount copy fallback", e)
-                shutil.copy2(mount_dir / f"{PREFIX}{n}.nc", dst)
-        full_dir = RAW_TMP
+        # Cluster: raw files already live in CLIMX_FULL_DIR (or a custom
+        # CLIMX_FULL_DIR) — read in place.
+        # Kaggle: the mount reads at ~26 MB/s, so localize the files to /tmp
+        # first — HF download (--download-missing) with mount-copy fallback.
+        if str(full_dir).startswith("/kaggle/input"):
+            RAW_TMP.mkdir(parents=True, exist_ok=True)
+            for n in ("hist_train_1850_1931", "hist_train_1932_2014",
+                      "train_ssp126", "train_ssp370", "train_ssp585",
+                      "test_forcings_ssp245"):
+                dst = RAW_TMP / f"{FULL_PREFIX}{n}.nc"
+                if dst.exists() and dst.stat().st_size > 1e9:
+                    continue
+                if args.download_missing:
+                    try:
+                        _curl_download(
+                            f"{HF_MIRROR}/datasets/{HF_REPO}/resolve/main/full/"
+                            f"{FULL_PREFIX}{n}.nc", dst, min_bytes=1_000_000_000)
+                    except Exception as e:
+                        log.warning("hf-mirror download failed (%s) — mount copy fallback", e)
+                        shutil.copy2(full_dir / f"{FULL_PREFIX}{n}.nc", dst)
+                else:
+                    log.info("copy %s from mount", f"{FULL_PREFIX}{n}.nc")
+                    shutil.copy2(full_dir / f"{FULL_PREFIX}{n}.nc", dst)
+            full_dir = RAW_TMP
         log.info("full-res data dir: %s", full_dir)
         ds = stage("open local full-res datasets", lambda: open_full_datasets_local(
             full_dir, scenarios=SCENARIOS))
@@ -201,41 +239,49 @@ def main():
             MODE_MARKER.write_text("none")
 
         ds.test_forcings = ds.test_forcings.sel(time=slice("2081-01-01", "2101-01-01"))
-        X_TEST_NC = CACHE_DIR / "X_test.nc"
-        if X_TEST_NC.exists():
-            try:
-                X_test = xr.open_dataset(X_TEST_NC, chunks={"time": 512, "lat": -1, "lon": -1})
-                _ = dict(X_test.sizes)
-                metadata_test = _metadata_for()
-            except Exception:
-                log.warning("X_test.nc is corrupt — removing and redoing")
-                X_TEST_NC.unlink()
-        if not X_TEST_NC.exists():
-            if mode == "none" and not CLIMATOLOGY.exists():
-                xr.Dataset().to_netcdf(CLIMATOLOGY)
-            from climx_project.preprocess import _save_chunked
-            from src.data_preprocessing.preprocessing import preprocess_test
-            X_test, metadata_test = stage(
-                "preprocess_test (SSP2-4.5 forcings)", lambda: preprocess_test(
-                    ds, preprocessing_path=paths.PREPROCESSING_DIR, version="full",
-                    scaling_params_path=SCALING_JSON, load_into_memory=False,
-                    stationarization_mode=mode))
-            metadata_test["stationarization_mode"] = mode
-            X_test = X_test.astype("float32")  # netCDF4 has no float16; f4 still halves the float64 bloat
-            encoding = {v: {"zlib": False, "_FillValue": None} for v in X_test.data_vars}
-            _save_chunked(X_test, X_TEST_NC, encoding=encoding)
-        log.info("X_test: %s", dict(X_test.sizes))
+        if args.build_x_test:
+            X_TEST_NC = CACHE_DIR / "X_test.nc"
+            if X_TEST_NC.exists():
+                try:
+                    X_test = xr.open_dataset(X_TEST_NC, chunks={"time": 512, "lat": -1, "lon": -1})
+                    _ = dict(X_test.sizes)
+                    metadata_test = _metadata_for()
+                except Exception:
+                    log.warning("X_test.nc is corrupt — removing and redoing")
+                    X_TEST_NC.unlink()
+            if not X_TEST_NC.exists():
+                if mode == "none" and not CLIMATOLOGY.exists():
+                    xr.Dataset().to_netcdf(CLIMATOLOGY)
+                from climx_project.preprocess import _save_chunked
+                from src.data_preprocessing.preprocessing import preprocess_test
+                X_test, metadata_test = stage(
+                    "preprocess_test (SSP2-4.5 forcings)", lambda: preprocess_test(
+                        ds, preprocessing_path=paths.PREPROCESSING_DIR_FULL, version="full",
+                        scaling_params_path=SCALING_JSON, load_into_memory=False,
+                        stationarization_mode=mode))
+                metadata_test["stationarization_mode"] = mode
+                X_test = X_test.astype("float32")  # netCDF4 has no float16; f4 still halves the float64 bloat
+                encoding = {v: {"zlib": False, "_FillValue": None} for v in X_test.data_vars}
+                _save_chunked(X_test, X_TEST_NC, encoding=encoding)
+            log.info("X_test: %s", dict(X_test.sizes))
+        else:
+            # X_test.nc is never consumed by the evaluate (test forcings are
+            # re-preprocessed chunk-wise); metadata is all it needs.
+            metadata_test = _metadata_for()
 
         ds.train = ds.train.isel(time=slice(0, None, args.subsample))
         X_scaled, _, _ = stage("pass B: lazy scaled fields", lambda: preprocess_train(
-            ds, preprocessing_path=paths.PREPROCESSING_DIR, version="full",
+            ds, preprocessing_path=paths.PREPROCESSING_DIR_FULL, version="full",
             scaling_params_path=SCALING_JSON, load_into_memory=False,
             stationarization_mode=mode))
 
         ENCODING = zarr_fp16_encoding()
         write_cache_x(X_scaled, CACHE_DIR, SCENARIOS, ENCODING)
         write_cache_y(full_dir, CACHE_DIR, SCENARIOS, ENCODING, SCALING_JSON)
-        hist = ds.hist
+        # The evaluate's hist window (Kaggle one-shots got it from the extras
+        # dataset; build mode must write its own).
+        stage("write hist window (1961-1990)", lambda: write_hist_window(
+            ds.hist, CACHE_DIR, ENCODING))
 
     # ---------- fit (shared) ----------
     # Training logger (W&B cloud on Kaggle via the notebook Secret; offline
@@ -312,13 +358,15 @@ def main():
                 sample_step=1, scenarios=train_scenarios, max_days=args.max_days,
                 early_stop_patience=args.patience,
                 accelerator="auto", devices=1,
-                model_path="/tmp/full_unet_models",
+                model_path=str(MODEL_PATH),
                 logger=train_logger if train_logger else False)))
-        emulator.save("/tmp/full_unet.pt")
-        # The scenario stores are dead weight after training — free the
-        # storage quota before the evaluate.
-        for dead in list(CACHE_DIR.glob("X_*.zarr")) + list(CACHE_DIR.glob("y_*.zarr")):
-            shutil.rmtree(dead)
+        emulator.save(str(EMULATOR_PT))
+        # The scenario stores are dead weight after training — on Kaggle free
+        # the storage quota before the evaluate (opt-in; the cluster keeps
+        # the cache for holdout/finetune).
+        if args.free_cache_after_train:
+            for dead in list(CACHE_DIR.glob("X_*.zarr")) + list(CACHE_DIR.glob("y_*.zarr")):
+                shutil.rmtree(dead)
     # Free the training-side + GPU memory before the evaluate: predict
     # accumulates ~12 GB of predictions and the reversal copies it; the GPU
     # training arena otherwise lingers and the forward OOMs.
@@ -328,40 +376,45 @@ def main():
         torch.cuda.empty_cache()
 
     if args.skip_evaluate:
-        log.info("SKIP_EVALUATE — model saved (/tmp/full_unet.pt + "
-                 "/tmp/full_unet_models checkpoints); evaluate in a later "
-                 "session with --load-model (no --finetune)")
+        log.info("SKIP_EVALUATE — model saved (%s + %s checkpoints); "
+                 "evaluate in a later session with --load-model (no --finetune)",
+                 EMULATOR_PT, MODEL_PATH)
         return
 
     # ---------- evaluate (86-year submission) ----------
     # The submission wants the indices over the FULL 2015-2100 span
     # (86 yearly values x grid — verified against sample_submission). The
     # preprocessed X_test for that span would be ~152 GB, so the test
-    # forcings are fetched (1.4 GB via HF) and transformed lazily per
-    # predict chunk.
+    # forcings are transformed lazily per predict chunk.
     from climx_project.fullres_eval import (compute_indices_eagerly,
                                             evaluate_pass1,
                                             open_hist_from_mount)
-    raw_test = Path("/tmp/raw_full") / "NorESM2-MM_r1i1p1f1_with_forcing_test_forcings_ssp245.nc"
-    if not raw_test.exists():
-        from huggingface_hub import hf_hub_download
-        log.info("hf download test forcings (1.4 GB)")
-        p_dl = hf_hub_download(
-            repo_id="isp-uv-es/ClimX", repo_type="dataset",
-            filename="full/NorESM2-MM_r1i1p1f1_with_forcing_test_forcings_ssp245.nc",
-            local_dir=str(Path("/tmp/hf_tmp")))
-        raw_test.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(p_dl, raw_test)
-    PRED_PATH = Path("/tmp/full_unet_predictions.zarr")
+    raw_test = full_dir / f"{FULL_PREFIX}test_forcings_ssp245.nc"
+    if not (raw_test.exists() and raw_test.stat().st_size > 1e9):
+        # Kaggle legacy: keep a /tmp copy (mount reads are slow); on the
+        # cluster the file lives in CLIMX_FULL_DIR.
+        local = RAW_TMP / raw_test.name
+        if local.exists() and local.stat().st_size > 1e9:
+            raw_test = local
+        elif args.download_missing:
+            _curl_download(f"{HF_MIRROR}/datasets/{HF_REPO}/resolve/main/full/"
+                           f"{raw_test.name}", local, min_bytes=1_000_000_000)
+            raw_test = local
+        else:
+            raise FileNotFoundError(
+                f"{raw_test} missing — run `python -m climx_project.data "
+                "download-full` (or pass --download-missing to fetch this "
+                "one file from the HF mirror)")
     stage("evaluate pass 1 (predict + reversal + save, fp16)",
           lambda: evaluate_pass1(emulator, raw_test, metadata_test, PRED_PATH))
     X_test = raw_test  # pass 2 loads the saved predictions; X_test is unused
-    hist = stage("open hist window from mount",
-                 lambda: open_hist_from_mount(from_cache_dirs, CACHE_DIR))
+    hist = stage("open hist window", lambda: (
+        open_hist_from_cache(CACHE_DIR) if list(CACHE_DIR.glob("hist_*.zarr"))
+        else open_hist_from_mount(from_cache_dirs, CACHE_DIR)))
     _, indices_pred = stage(
         "evaluate pass 2 (indices from saved predictions)", lambda: emulator.evaluate(
             X_test, metadata_test,
-            results_path=Path("/tmp/full_unet_evaluation.json"),
+            results_path=EVAL_JSON,
             predictions_path=PRED_PATH,
             historical_data_path=hist, TARGET_VARIABLES=paths.TARGET_VARIABLES,
             LOAD_PREDICTIONS=True, compute_indices=True))

@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Cluster launcher — runs one pipeline stage inside a tmux session so it
+# survives SSH drops. Re-running an existing stage re-uses its session
+# instead of double-launching.
+#
+#   bash scripts/cluster/run.sh <stage> [args...]
+#
+# Stages:
+#   env-check   torch + CUDA + GPU sanity check
+#   download    full-resolution raw data (~164 GB, hf-mirror, resumable)
+#   check       verify the full raw layout (sizes + 192x288 grids)
+#   cache       build the fp16+zstd cache stores (add --scenarios ssp126 &c.)
+#   smoke       end-to-end full-grid smoke test (needs raw files)
+#   train       full-res U-Net training (args go to scripts/fullres_train.py)
+#   holdout     ssp370 2081-2100 local rnNSE holdout
+#   tb          TensorBoard server (tunnel: ssh -L 6006:localhost:6006 ...)
+#   submit      kaggle submission (FILE and MSG args required)
+#
+# Full output also lands in results/logs/<stage>.log (gitignored).
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO="$(cd "$SCRIPT_DIR/../.." && pwd)"
+[ -f "$SCRIPT_DIR/env.sh" ] && source "$SCRIPT_DIR/env.sh"
+
+usage() {
+    echo "usage: run.sh <stage> [args...]   stages: env-check download check cache smoke train holdout tb submit"
+    exit 2
+}
+[ $# -ge 1 ] || usage
+STAGE="$1"; shift || true
+
+SESSION="climx-$STAGE"
+LOGDIR="$REPO/results/logs"
+LOG="$LOGDIR/$STAGE.log"
+mkdir -p "$LOGDIR"
+
+case "$STAGE" in
+    env-check) CMD="python -c 'import torch; print(\"torch\", torch.__version__, \"| cuda available:\", torch.cuda.is_available(), \"|\", torch.cuda.get_device_name(0) if torch.cuda.is_available() else \"NO GPU\")' && nvidia-smi" ;;
+    download)  CMD="python -m climx_project.data download-full" ;;
+    check)     CMD="python -m climx_project.data check-full" ;;
+    cache)     CMD="python scripts/full_cache.py --no-upload $*" ;;
+    smoke)     CMD="python scripts/fullres_smoke.py --local" ;;
+    train)     CMD="python scripts/fullres_train.py $*" ;;
+    holdout)   CMD="python scripts/fullres_holdout.py $*" ;;
+    tb)        CMD="tensorboard --logdir results/runs/tensorboard --port 6006 --bind_all" ;;
+    submit)    CMD="python -m climx_project.submission submit $*" ;;
+    *)         usage ;;
+esac
+
+if ! command -v tmux >/dev/null 2>&1; then
+    echo "tmux is not installed (it's a system package, not a conda one)."
+    echo "Run the stage in the foreground instead:  cd $REPO && $CMD"
+    exit 1
+fi
+
+if tmux has-session -t "$SESSION" 2>/dev/null; then
+    echo "session '$SESSION' already running — attach with:  tmux attach -t $SESSION"
+    echo "log: $LOG"
+    exit 0
+fi
+
+tmux new-session -d -s "$SESSION" -x 220 -y 50
+tmux pipe-pane -t "$SESSION" -o "cat >> $LOG"
+tmux send-keys -t "$SESSION" "cd $REPO && $CMD" Enter
+echo "started '$SESSION' — attach:  tmux attach -t $SESSION"
+echo "log: $LOG   (tail -f it without attaching)"
+echo "detach again with Ctrl-b then d; sessions survive SSH drops."
