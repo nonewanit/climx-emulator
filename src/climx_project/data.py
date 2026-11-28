@@ -20,6 +20,7 @@ CLI:
 import argparse
 import logging
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -113,25 +114,35 @@ HF_LITE_FILES = (
 
 
 def _curl_download(url: str, target: Path, min_bytes: int, retries: int = 5) -> None:
-    """Resumable curl -4 download; skips targets that already reached min_bytes.
+    """Resumable download; skips targets that already reached min_bytes.
 
-    huggingface_hub's HTTP client prefers IPv6, which machines on this network
-    cannot route — curl -4 forces IPv4. `-C -` resumes partial files;
-    --retry-all-errors survives mid-transfer stalls. Idempotent: a target at
-    or above min_bytes is left alone (so size check failures call this again
-    after unlink(), never on their own).
+    Prefers aria2c when it's on PATH: multi-connection per file (-x) beats
+    the per-connection throttle hf-mirror applies (~2-3 MB/s each; the mirror
+    serves Range requests). Falls back to curl -4 -C - (huggingface_hub's
+    HTTP client prefers IPv6, which machines on this network cannot route —
+    curl -4 forces IPv4). Idempotent: a target at or above min_bytes is left
+    alone (so size check failures call this again after unlink(), never on
+    their own). A file started by curl resumes single-connection under
+    aria2c (no control file) — no data lost.
     """
     if target.exists() and target.stat().st_size >= min_bytes:
         logger.info("Already present: %s (%.1f GB)", target.name, target.stat().st_size / 1e9)
         return
     target.parent.mkdir(parents=True, exist_ok=True)
-    cmd = ["curl", "-4", "-L", "-C", "-", "--retry-all-errors", "--retry", str(retries),
-           "--connect-timeout", "20", "-o", str(target), url]
+    aria = shutil.which("aria2c")
+    if aria:
+        cmd = [aria, "-x", "4", "-s", "4", "-k", "1M", "-c",
+               "--retry-wait", "10", "-m", str(retries),
+               "--connect-timeout", "20", "--summary-interval", "60",
+               "-d", str(target.parent), "-o", target.name, url]
+    else:
+        cmd = ["curl", "-4", "-L", "-C", "-", "--retry-all-errors", "--retry", str(retries),
+               "--connect-timeout", "20", "-o", str(target), url]
     logger.info("Downloading %s ...", target.name)
     result = subprocess.run(cmd)
     if result.returncode != 0 or not target.exists() or target.stat().st_size < min_bytes:
         raise RuntimeError(
-            f"Download failed for {target.name} (curl exit {result.returncode}, "
+            f"Download failed for {target.name} (exit {result.returncode}, "
             f"{target.stat().st_size if target.exists() else 0} bytes)")
 
 
@@ -404,7 +415,7 @@ def _grid_is_full(path: Path) -> bool:
         return False
 
 
-def download_full(files: tuple[str, ...] = FULL_FILES, jobs: int = 3,
+def download_full(files: tuple[str, ...] = FULL_FILES, jobs: int = 6,
                   force: bool = False) -> None:
     """Download the full-resolution (192x288, ~164 GB) NetCDFs from the HF mirror.
 
@@ -542,7 +553,7 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("check", help="verify the data/lite/ layout")
     p = sub.add_parser("download-full", help="download the full-resolution (192x288, ~164 GB) files from the HF mirror into CLIMX_FULL_DIR")
     p.add_argument("--files", nargs="*", default=None, help="logical names to download (default: all six)")
-    p.add_argument("--jobs", type=int, default=3, help="parallel download streams (default: 3)")
+    p.add_argument("--jobs", type=int, default=6, help="parallel files in flight (default: 6; each gets -x4 connections with aria2c)")
     p.add_argument("--force", action="store_true", help="unlink existing files before downloading")
     sub.add_parser("check-full", help="verify the full-resolution layout (sizes + 192x288 grids)")
     args = parser.parse_args(argv)
