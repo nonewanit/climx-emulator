@@ -47,7 +47,7 @@ pip install -e .          # installs ONLY climx_project; run from repo root
 
 **Cluster (course, 8× A800):**
 - x86_64, CUDA driver 13.0, **no Slurm — tmux only** (sessions survive SSH drops, not reboots; every pipeline stage is resumable by design). GPUs are first-come-first-served: `nvidia-smi` before launching, `CUDA_VISIBLE_DEVICES` in `scripts/cluster/env.sh`.
-- China network there too: same ghfast.top / hf-mirror routes; **torch from the aliyun pytorch-wheels mirror** (cu129; cu126 fallback — never the cu130 index).
+- Network there (verified Nov 28, 2026): `github.com` reachable directly (WSL2's ghfast.top/ssh-443 workarounds don't apply); `huggingface.co` blocked → hf-mirror; pypi via TUNA (course-preset `PIP_INDEX_URL` in `.bashrc`); wandb.ai reachable but TensorBoard stays the default. Miniforge3 + mamba 2.9 live at `~/miniforge3` with TUNA conda mirrors in `~/.condarc` (`mamba 2.x` dropped `mamba init` — the shell hook is `conda init`). **torch from the aliyun pytorch-wheels mirror** (cu129; cu126 fallback — never the cu130 index).
 - Env: `environment-cluster.yml` (**zarr 3** — `fullres_eval` needs `zarr.codecs.BloscCodec`; the fullres path was validated against zarr 3 on Kaggle), no torch/wandb (TensorBoard only).
 - `CLIMX_DASK_SCHEDULER=threads` for the cache build (local files; the WSL deadlock doesn't apply). Keep the single-threaded default everywhere else.
 - Disk: one full pipeline round ≈ 360 GB (raw 164 GB + cache ~110 GB + results ~50 GB); `CLIMX_DATA_DIR` must point at the big partition before first use.

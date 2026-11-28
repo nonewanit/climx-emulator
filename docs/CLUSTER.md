@@ -5,9 +5,12 @@ Step-by-step: move the repo to the cluster, download + preprocess the FULL
 development keeps working exactly as before (lite pipeline untouched).
 
 - No Slurm on this cluster → **tmux** is the run mechanism (taught in §10).
-- China network: `github.com` and `huggingface.co` are blocked. Git goes
-  through `https://ghfast.top/`; data comes from `https://hf-mirror.com`.
-- TensorBoard is the logger (no W&B on the cluster).
+- Network (verified Nov 28, 2026): `github.com` is reachable directly from
+  the cluster (WSL2 still needs ghfast.top / ssh-443); `huggingface.co` is
+  BLOCKED — data comes from `https://hf-mirror.com`; pypi goes through the
+  TUNA mirror (already preset by the course in `~/.bashrc`).
+- TensorBoard is the logger (wandb.ai happens to be reachable, but
+  TensorBoard stays the default per team decision).
 
 ## 1. Overview
 
@@ -56,32 +59,33 @@ Install tmux if missing (system package, NOT in the conda env):
 
 ## 3. Git setup
 
-github.com is blocked on the cluster (and on WSL2). Two working options:
+github.com is reachable DIRECTLY from the cluster (verified Nov 28, 2026):
 
 ```bash
-# Option A (https, always works): clone through the proxy
-git clone https://ghfast.top/https://github.com/nonewanit/climx-emulator.git
+git clone https://github.com/nonewanit/climx-emulator.git
 cd climx-emulator
-
-# Option B (keep the SSH remote github.com:22 if it happens to work, or
-# route SSH over port 443): add to ~/.ssh/config on BOTH machines
-#   Host github.com
-#     HostName ssh.github.com
-#     Port 443
-#     User git
-# then: git remote set-url origin git@github.com:nonewanit/climx-emulator.git
 ```
 
-Pushing results back (scores.md, script fixes) from the cluster works with
-either option; `ghfast.top` pushes can be flaky, so prefer the ssh-443 route
-when it connects. The repo itself is small (MBs — `data/` and `results/`
+(On WSL2 github.com is blocked — clone via
+`https://ghfast.top/https://github.com/...` or push over ssh-443; see
+CLAUDE.md's WSL2 section. If the cluster's access ever changes, the same
+ghfast.top URL works there too.)
+
+Pushing results back (scores.md, script fixes) from the cluster: plain
+`git push` if you add an SSH key for the account on the cluster, or HTTPS
+with a GitHub PAT. The repo itself is small (MBs — `data/` and `results/`
 are gitignored), so transfers are cheap.
 
 ## 4. Environment
 
+Miniforge3 is already installed at `~/miniforge3` (conda 26.9 + mamba 2.9)
+with TUNA channel mirrors in `~/.condarc` and `conda init bash` in
+`~/.bashrc` (mamba 2.x dropped `mamba init` — use `conda init`). The course
+server already presets `PIP_INDEX_URL` to TUNA.
+
 ```bash
 cd climx-emulator
-conda env create -f environment-cluster.yml     # zarr 3, no torch yet
+mamba env create -f environment-cluster.yml     # zarr 3, no torch yet
 conda activate climx
 
 # torch: CUDA 13.0 driver runs cu12x wheels fine (backward compatible).
