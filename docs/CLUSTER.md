@@ -90,11 +90,13 @@ mamba env create -y -f environment-cluster.yml  # zarr 3, no torch yet
 conda activate climx
 
 # torch: CUDA 13.0 driver runs cu12x wheels fine (backward compatible).
-# 2.9.0+cu129 matches the repo pin and is confirmed on the mirror:
-pip install torch==2.9.0 --index-url https://mirrors.aliyun.com/pytorch-wheels/cu129
-# fallbacks: .../cu126 on the same mirror, or
-# pip install torch==2.9.0 -i https://pypi.tuna.tsinghua.edu.cn/simple
-# (do NOT use the cu130 index — its listing is unreliable)
+# The aliyun pytorch-wheels page is JS-rendered, so pip can't read it —
+# download the wheel directly (resumable curl), then install the file:
+curl -4 -L -C - -O "https://mirrors.aliyun.com/pytorch-wheels/cu129/torch-2.9.0+cu129-cp311-cp311-manylinux_2_28_x86_64.whl"
+pip install ./torch-2.9.0+cu129-cp311-cp311-manylinux_2_28_x86_64.whl   # deps via TUNA pypi
+# fallback: pip install torch==2.9.0 -i https://pypi.tuna.tsinghua.edu.cn/simple
+# (the PyPI default wheel bundles CUDA and runs on this driver too;
+#  do NOT use the cu130 index — its listing is unreliable)
 
 pip install -e .
 

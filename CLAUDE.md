@@ -19,7 +19,7 @@ pip install -e .          # installs ONLY climx_project; run from repo root
 - Module CLIs: `python -m climx_project.data {download,download-hf,map-lite,check,download-full,check-full}`, `python -m climx_project.preprocess`, `python -m climx_project.submission {verify,submit}`, `python -m climx_project.holdout`.
 
 **Cluster (8× A800, full-grid — see `docs/CLUSTER.md` for the step-by-step):**
-- Env: `conda env create -f environment-cluster.yml` (zarr 3) + `pip install torch==2.9.0 --index-url https://mirrors.aliyun.com/pytorch-wheels/cu129` (CUDA 13.0 driver runs cu12x wheels; the cu130 index is unreliable) + `pip install -e .`.
+- Env: `mamba env create -y -f environment-cluster.yml` (zarr 3) + torch 2.9.0+cu129 via direct wheel download (the aliyun pytorch-wheels page is JS-rendered — pip can't parse it; `curl -4 -L -C - -O <cu129 wheel URL>` then `pip install ./wheel`; fallback TUNA pypi's CUDA-bundled default wheel; CUDA 13.0 driver runs cu12x wheels; the cu130 index is unreliable) + `pip install -e .`.
 - `bash scripts/cluster/run.sh <stage>` — tmux-backed launcher, stages `env-check download check cache smoke train holdout tb submit` (args pass through; logs → `results/logs/<stage>.log`; `make cluster-<stage> ARGS=...` aliases). One session per scenario for the cache build.
 - `python scripts/fullres_train.py [--from-cache implied] [--epochs N] [--finetune] [--skip-evaluate] [--max-days N]`, `scripts/full_cache.py --no-upload --scenarios <scen>`, `scripts/fullres_holdout.py`, `scripts/fullres_smoke.py --local`.
 - TensorBoard: `run.sh tb` + `ssh -L 6006:localhost:6006 <host>` from WSL2. No W&B on the cluster.
