@@ -85,7 +85,8 @@ server already presets `PIP_INDEX_URL` to TUNA.
 
 ```bash
 cd climx-emulator
-mamba env create -f environment-cluster.yml     # zarr 3, no torch yet
+mamba env create -y -f environment-cluster.yml  # zarr 3, no torch yet
+# (-y: new mamba asks "Confirm changes: [Y/n]" for transactions)
 conda activate climx
 
 # torch: CUDA 13.0 driver runs cu12x wheels fine (backward compatible).
