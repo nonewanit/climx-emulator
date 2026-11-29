@@ -21,7 +21,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$SCRIPT_DIR/../.." && pwd)"
-[ -f "$SCRIPT_DIR/env.sh" ] && source "$SCRIPT_DIR/env.sh"
+ENVSH="$SCRIPT_DIR/env.sh"
+[ -f "$ENVSH" ] && source "$ENVSH"
 
 usage() {
     echo "usage: run.sh <stage> [tag] [args...]   stages: env-check download check cache smoke train holdout tb submit"
@@ -55,6 +56,14 @@ case "$STAGE" in
     submit)    CMD="python -m climx_project.submission submit $*" ;;
     *)         usage ;;
 esac
+
+# Re-source env.sh INSIDE the pane: the tmux SERVER caches a global
+# environment from whenever it first started, and that stale copy overrides
+# the launching client's env (observed: CUDA_VISIBLE_DEVICES stuck at 3
+# while env.sh said 4). Re-exporting in the pane guarantees env.sh wins.
+if [ -f "$ENVSH" ]; then
+    CMD="source $ENVSH && $CMD"
+fi
 
 # Activate the conda env named in env.sh (CLIMX_CONDA_ENV) inside the tmux
 # pane — its shell only has the base hook, and every stage needs `climx`.
