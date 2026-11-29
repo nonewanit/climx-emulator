@@ -13,3 +13,4 @@
 | 2026-11-29 | worldmodel | -0.4378 | submission_worldmodel.parquet | - | 9bcffd8 |
 | 2026-11-29 | worldmodel+SOFT (lite, CLI holdout) | -0.4595 | – | – | SOFT arXiv:2607.21080 |
 | 2026-11-29 | worldmodel base (lite, CLI holdout) | -0.4376 | – | – | fresh pretrain, best-roller ep03 |
+| 2026-11-29 | analog lite debug (4 members) | +0.14659 (lite diag, non-native metric) | submission_analog_lite.parquet | **-0.46408** | 8d1d02d — best LB entry; beats every NN; native v7 next |
