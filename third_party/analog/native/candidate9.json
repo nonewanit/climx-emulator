@@ -1,0 +1,14 @@
+{
+  "center": 0.5,
+  "qlinear": true,
+  "t_shrink": 0.9,
+  "extra": 0.5,
+  "extra_kind": "so2",
+  "pr_center": 0.5,
+  "pr_extra": 0.3,
+  "fix_ex_center": true,
+  "qstrength": 0.8,
+  "w_tau": 1.5,
+  "quant_month": true,
+  "qsmooth": true
+}
