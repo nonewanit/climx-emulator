@@ -153,7 +153,7 @@ class Pool:
             d = {}
             for v in VARS:
                 a = np.load(f'{CL}/{k}_{v}.npy', mmap_mode='r')
-                d[v] = torch.from_numpy(np.ascontiguousarray(a)).to(DEV)
+                d[v] = torch.from_numpy(np.ascontiguousarray(a))  # CPU pool; per-year GPU move in get()
             self.data[k] = d
         self.keys = keys
 
@@ -165,7 +165,7 @@ class Pool:
         x = a[s:min(e, T)]
         if pad: x = torch.cat([x[:1].expand(pad, -1), x], 0)
         if x.shape[0] < prev + n: x = torch.cat([x, x[-1:].expand(prev + n - x.shape[0], -1)], 0)
-        x = x.float()
+        x = x.float().to(DEV)
         return x if v == 'pr' else x * 0.01 + 273.15
 
 
