@@ -385,6 +385,71 @@ class _WindowDataset(Dataset):
                 torch.from_numpy(y[t]))
 
 
+@torch.no_grad()
+def generate_biased_states(model, f_arr, hist_arr, batch_size=256,
+                           device=None) -> np.ndarray:
+    """SOFT stage 1 (Nipping the Butterfly Effect in the Bud, arXiv:2607.21080):
+    generate the model's OWN one-step teacher-forced states.
+
+    yhat[t] = model(f_t, real history y[t-tau:t]) for every t in [tau, T).
+    The frozen base model produces these "biased inputs" (stopgrad by
+    construction — no_grad); the fine-tune stage then trains on windows whose
+    LAST history slot is yhat[t-1] instead of the ground-truth y[t-1].
+
+    f_arr: (T, F, H, W), hist_arr: (T, 7, H, W) numpy float32, both in the
+    stationarized space. Returns (T, 7, H, W); entries [0:tau] are zeros.
+    """
+    if device is None:
+        device = next(model.parameters()).device
+    tau = int(model.tau)
+    T = f_arr.shape[0]
+    n_out = hist_arr.shape[1]
+    out = np.zeros((T, n_out, *hist_arr.shape[2:]), dtype=np.float32)
+    model.eval()
+    idx = np.arange(tau, T)
+    for s in range(0, len(idx), batch_size):
+        chunk = idx[s:s + batch_size]
+        f = torch.from_numpy(np.ascontiguousarray(f_arr[chunk])).to(device)
+        hist = np.stack([hist_arr[c - tau:c] for c in chunk])
+        hist = torch.from_numpy(np.ascontiguousarray(hist)).to(device)
+        out[chunk] = model(f, hist).cpu().numpy()
+    return out
+
+
+class SoftWindowDataset(Dataset):
+    """SOFT fine-tune windows: history = (tau-1) REAL states + the generated
+    yhat[t-1] as the last slot. Sample t -> (f_t, hist', y_t).
+
+    The biased last slot is exactly the one-step self-output the frozen base
+    produced from the real window ending at t-1 — the paper's
+    X̂_t = stopgrad[f_base(X_{t-dt})], mapped to the tau-window model.
+    """
+
+    def __init__(self, xs: dict, ys: dict, yhats: dict, tau: int):
+        self.tau = int(tau)
+        self.xs, self.ys, self.yhats = xs, ys, yhats
+        self.samples = []
+        for scen, xa in xs.items():
+            t_len = xa.shape[0]
+            # t needs yhat[t-1] (t-1 >= tau) and a full real prefix
+            self.samples.extend((scen, t) for t in range(self.tau + 1, t_len))
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, i):
+        scen, t = self.samples[i]
+        tau = self.tau
+        x = self.xs[scen]
+        y = self.ys[scen]
+        hist = np.empty((tau, *y.shape[1:]), dtype=np.float32)
+        hist[:tau - 1] = y[t - tau + 1:t]      # real states y[t-tau+1 .. t-1]
+        hist[-1] = self.yhats[scen][t - 1]     # generated biased state
+        return (torch.from_numpy(x[t]),
+                torch.from_numpy(hist),
+                torch.from_numpy(y[t]))
+
+
 class WorldModelEmulator(Emulator):
     def __init__(self, model_params):
         self.model_params = dict(model_params)

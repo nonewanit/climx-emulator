@@ -25,7 +25,7 @@ ENVSH="$SCRIPT_DIR/env.sh"
 [ -f "$ENVSH" ] && source "$ENVSH"
 
 usage() {
-    echo "usage: run.sh <stage> [tag] [args...]   stages: env-check download check cache smoke train holdout tb submit"
+    echo "usage: run.sh <stage> [tag] [args...]   stages: env-check download check cache smoke train hydra holdout tb submit"
     exit 2
 }
 [ $# -ge 1 ] || usage
@@ -51,11 +51,18 @@ case "$STAGE" in
     cache)     CMD="python scripts/full_cache.py --no-upload $*" ;;
     smoke)     CMD="python scripts/fullres_smoke.py --local" ;;
     train)     CMD="python scripts/fullres_train.py $*" ;;
+    hydra)     CMD="python train.py $*" ;;
     holdout)   CMD="python scripts/fullres_holdout.py $*" ;;
     tb)        CMD="tensorboard --logdir results/runs/tensorboard --port 6006 --bind_all" ;;
     submit)    CMD="python -m climx_project.submission submit $*" ;;
     *)         usage ;;
 esac
+
+# Per-run GPU override: RUNSH_CUDA=5 run.sh train foo ... (defaults to
+# env.sh's CUDA_VISIBLE_DEVICES). Used for parallel runs on different cards.
+if [ -n "${RUNSH_CUDA:-}" ]; then
+    CMD="export CUDA_VISIBLE_DEVICES=$RUNSH_CUDA && $CMD"
+fi
 
 # Re-source env.sh INSIDE the pane: the tmux SERVER caches a global
 # environment from whenever it first started, and that stale copy overrides
