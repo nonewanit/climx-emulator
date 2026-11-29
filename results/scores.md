@@ -12,3 +12,4 @@
 | 2026-11-29 | worldmodel (lite, best local ckpt) | -0.4737 | – | – | holdout rerun |
 | 2026-11-29 | worldmodel | -0.4378 | submission_worldmodel.parquet | - | 9bcffd8 |
 | 2026-11-29 | worldmodel+SOFT (lite, CLI holdout) | -0.4595 | – | – | SOFT arXiv:2607.21080 |
+| 2026-11-29 | worldmodel base (lite, CLI holdout) | -0.4376 | – | – | fresh pretrain, best-roller ep03 |
