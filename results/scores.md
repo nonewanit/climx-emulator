@@ -14,3 +14,4 @@
 | 2026-11-29 | worldmodel+SOFT (lite, CLI holdout) | -0.4595 | – | – | SOFT arXiv:2607.21080 |
 | 2026-11-29 | worldmodel base (lite, CLI holdout) | -0.4376 | – | – | fresh pretrain, best-roller ep03 |
 | 2026-11-29 | analog lite debug (4 members) | +0.14659 (lite diag, non-native metric) | submission_analog_lite.parquet | **-0.46408** | 8d1d02d — best LB entry; beats every NN; native v7 next |
+| 2026-11-29 | analog native v9 (160 members) | **0.180326 (ssp370, exact repro of public 0.180326)** | submission_analog_native_v9.parquet | pending (quota) | dfdf438 — full session9 pipeline on cluster; gidx vs xclim verified; submit at quota reset |
