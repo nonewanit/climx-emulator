@@ -13,7 +13,12 @@ channels:
   - conda-forge
 dependencies:
   - python=3.11
-  - xarray=2024.07.0
+  # zarr 3 needs a NEWER xarray than the local env's 2024.07.0 pin: that
+  # version writes `chunks: None` into the v3 encoding and rejects the
+  # `compressors` key (cache build crashed with parse_shapelike/None and
+  # "unexpected encoding parameters"). The fullres code was validated on
+  # Kaggle against the latest xarray — keep it unpinned here.
+  - xarray
   - dask=2024.08.1
   - numpy=2.1.1
   - pandas=2.2.3
