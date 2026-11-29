@@ -24,15 +24,23 @@ REPO="$(cd "$SCRIPT_DIR/../.." && pwd)"
 [ -f "$SCRIPT_DIR/env.sh" ] && source "$SCRIPT_DIR/env.sh"
 
 usage() {
-    echo "usage: run.sh <stage> [args...]   stages: env-check download check cache smoke train holdout tb submit"
+    echo "usage: run.sh <stage> [tag] [args...]   stages: env-check download check cache smoke train holdout tb submit"
     exit 2
 }
 [ $# -ge 1 ] || usage
 STAGE="$1"; shift || true
 
-SESSION="climx-$STAGE"
+# Optional tag for stages you may run in PARALLEL (cache per scenario,
+# concurrent train runs): `run.sh cache ssp126 --scenarios ssp126` ->
+# session climx-cache-ssp126, log results/logs/cache-ssp126.log.
+TAG=""
+if [ $# -ge 1 ] && [[ "$1" != -* ]] && { [ "$STAGE" = cache ] || [ "$STAGE" = train ]; }; then
+    TAG="-$1"; shift
+fi
+
+SESSION="climx-$STAGE$TAG"
 LOGDIR="$REPO/results/logs"
-LOG="$LOGDIR/$STAGE.log"
+LOG="$LOGDIR/$STAGE$TAG.log"
 mkdir -p "$LOGDIR"
 
 case "$STAGE" in
