@@ -35,7 +35,7 @@ STAGE="$1"; shift || true
 # concurrent train runs): `run.sh cache ssp126 --scenarios ssp126` ->
 # session climx-cache-ssp126, log results/logs/cache-ssp126.log.
 TAG=""
-if [ $# -ge 1 ] && [[ "$1" != -* ]] && { [ "$STAGE" = cache ] || [ "$STAGE" = train ]; }; then
+if [ $# -ge 1 ] && [[ "$1" != -* ]] && { [ "$STAGE" = cache ] || [ "$STAGE" = train ] || [ "$STAGE" = hydra ] || [ "$STAGE" = holdout ]; }; then
     TAG="-$1"; shift
 fi
 
