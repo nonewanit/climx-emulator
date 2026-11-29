@@ -10,3 +10,5 @@
 | 2026-11-16 | unet (metric weights) | -0.4415 | - | - | bbbafc4 (scorer-derived loss — negative on lite; confounded by LR + sync_dist) |
 | 2026-11-29 | unet_full (5ep) | -0.6048 | submission_unet_full.parquet | – | ec320ae |
 | 2026-11-29 | worldmodel (lite, best local ckpt) | -0.4737 | – | – | holdout rerun |
+| 2026-11-29 | worldmodel | -0.4378 | submission_worldmodel.parquet | - | 9bcffd8 |
+| 2026-11-29 | worldmodel+SOFT (lite, CLI holdout) | -0.4595 | – | – | SOFT arXiv:2607.21080 |
