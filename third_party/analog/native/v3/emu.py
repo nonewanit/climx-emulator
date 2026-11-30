@@ -202,14 +202,14 @@ def truth(sc, thr):
 
 
 def run(target, train, K=64, sigma=3.0, var_scale=True, batch=32, nyears=86, select='nearest', seed=0, prcap=(0.5, 2.0),
-        hist_from=1933, log=True, same_w=lambda i: 0.0, save=None, oracle=False, alpha=10.0, prfac=True, gmodel='ridge', Gt_override=None, pat_g='smooth', pr_shrink=1.0, t_shrink=1.0, sp_t=0.0, sp_p=0.0, qdm=(), quadratic=0.0, qlinear=False, qstrength=1.0, center=0.0, extra=0.0, extra_kind='so2', pr_center=0.0, qtail=False, pr_extra=0.0, fix_ex_center=False, center_std=0.0, var_shrink=1.0, qslope_boost=1.0, qhigh_boost=1.0, w_tau=0.0, quant_month=False, qsmooth=False, local_extra=0.0):
+        hist_from=1933, log=True, same_w=lambda i: 0.0, save=None, oracle=False, alpha=10.0, prfac=True, gmodel='ridge', Gt_override=None, pat_g='smooth', pr_shrink=1.0, t_shrink=1.0, sp_t=0.0, sp_p=0.0, qdm=(), quadratic=0.0, qlinear=False, qstrength=1.0, center=0.0, extra=0.0, extra_kind='so2', pr_center=0.0, qtail=False, pr_extra=0.0, fix_ex_center=False, center_std=0.0, var_shrink=1.0, qslope_boost=1.0, qhigh_boost=1.0, w_tau=0.0, quant_month=False, qsmooth=False, local_extra=0.0, save_fields=None, corrector=None):
     thr = thresholds()
     if gmodel == 'ridge':
         G = fit_gmst(train, alpha)
     else:
         import gm
         G, _ = gm.fit_predict(train, taus=(5.0, 200.0), cols=(0, 1))
-    Gt = G[target][:nyears]
+    Gt = (G[target][:nyears] if target in G else smooth_g(target, sigma)[:nyears])
     if Gt_override is not None: Gt = np.asarray(Gt_override)[:nyears]
     if oracle: Gt = smooth_g(target, sigma)[:nyears]
     if pat_g == 'forc2':
@@ -250,6 +250,7 @@ def run(target, train, K=64, sigma=3.0, var_scale=True, batch=32, nyears=86, sel
         qst = {k: np.load(f'{CL}/{k}_pr_{suffix}.npy') for k in ['hist']+train}
     rng = np.random.default_rng(seed)
     out = {k: np.zeros((nyears, C), 'f8') for k in gidx.INDEX}
+    fld_acc = {}
     t0 = time.time()
     for i in range(nyears):
         n = 364 if (FIRST[target] + i) == 2100 else 365
@@ -260,7 +261,7 @@ def run(target, train, K=64, sigma=3.0, var_scale=True, batch=32, nyears=86, sel
         elif select == 'sameyear':
             idx = np.array(same)
         elif select == 'hybrid':
-            nsame = int(round(K * same_w(i)))
+            nsame = int(round(K * same_w(i))) if same else 0
             near = [j for j in np.argsort(np.abs(cg - Gt[i]), kind='stable') if j not in same][:K - nsame]
             if w_tau > 0 and len(near) > 0:
                 d_near = np.abs(cg[near] - Gt[i])
@@ -309,6 +310,8 @@ def run(target, train, K=64, sigma=3.0, var_scale=True, batch=32, nyears=86, sel
             pr_corr = (q_pool - q_mod) * pr_center
         for b0 in range(0, K, batch):
             sel = idx[b0:b0 + batch]
+            if len(sel) == 0:
+                continue
             fld = {v: [] for v in VARS}
             for j in sel:
                 k, y, gs, jj = cand[j][:4]; dG = float(Gt[i] - gs)
@@ -360,6 +363,13 @@ def run(target, train, K=64, sigma=3.0, var_scale=True, batch=32, nyears=86, sel
                             x = x - correction[v]
                     fld[v].append(x)
             fld = {v: torch.stack(a) for v, a in fld.items()}
+            if corrector is not None:
+                fld = corrector(fld, float(Gt[i]), float(FC[target][i, 1]), n)
+            if save_fields is not None:
+                for v in ('tas', 'tasmax', 'tasmin'):
+                    if v not in fld_acc:
+                        fld_acc[v] = torch.zeros((n, C), dtype=torch.float32, device='cpu')
+                    fld_acc[v] += fld[v][:, :n].sum(0).cpu()
             tas = fld['tas']; tx = torch.maximum(fld['tasmax'], tas); tn = torch.minimum(fld['tasmin'], tas)
             pr = fld['pr']
             prev = pr[:, :4] if i > 0 else None
@@ -370,6 +380,8 @@ def run(target, train, K=64, sigma=3.0, var_scale=True, batch=32, nyears=86, sel
             for kk in gidx.INDEX: out[kk][i] *= K / Kc
             del fld, tas, tx, tn, pr, o
         if log and i % 20 == 0: print('year', i, round(time.time() - t0, 1), flush=True)
+    if save_fields is not None:
+        np.savez(save_fields, **{v: (fld_acc[v] / K).numpy().astype('f4') for v in ('tas', 'tasmax', 'tasmin')})
     return {k: (v / K).astype('f4') for k, v in out.items()}, Gt
 
 
