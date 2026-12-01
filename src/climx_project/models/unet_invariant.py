@@ -137,10 +137,11 @@ class UNetInvariantModule(UNetModule):
                      on_step=False, on_epoch=True, sync_dist=True)
         else:
             # val: PLAIN weighted MSE (r.mean() over the batch), identical in
-            # scale and meaning to the unet baseline's val_loss.
+            # scale and meaning to the unet baseline's val_loss. (No risk
+            # variance here: val batches keep the scenario-major order, so
+            # each batch is single-scenario and a batch-level Var_e is ~0
+            # by construction.)
             loss = r.mean()
-            self.log("val_risk_var", R.var(unbiased=False), prog_bar=False,
-                     on_step=False, on_epoch=True, sync_dist=True)
 
         # sync_dist=True: under DDP each rank otherwise logs only its own
         # subset of the val batches (same convention as the parent).
