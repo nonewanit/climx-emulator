@@ -345,6 +345,14 @@ class UNetInvariantEmulator(UNetEmulator):
                 torch.utils.data.SequentialSampler(train_ds),
                 batch_size, seed=42),
             num_workers=int(tp.get("num_workers", 0)))
+        # Custom batch sampler: opt out of Lightning's distributed sampler
+        # injection (single-device run — nothing to distribute, semantics
+        # unchanged). With injection enabled the CombinedLoader machinery
+        # around the re-instantiated sampler hit
+        # "RuntimeError: Please call `iter(combined_loader)` first." on the
+        # cluster GPU run. If a future error persists here, rerun with
+        # HYDRA_FULL_ERROR=1 for the full traceback.
+        tp.setdefault("use_distributed_sampler", False)
         val_dl = DataLoader(val_ds, batch_size=batch_size,
                             shuffle=False,
                             num_workers=int(tp.get("num_workers", 0)))
