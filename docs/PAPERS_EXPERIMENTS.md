@@ -72,10 +72,16 @@ python scripts/worldmodel_profile_compare.py \
     --days 730
 ```
 
-CR baselines: worldmodel base −0.4376 (CLI holdout), SOFT −0.4595.
-Reading the profile: baseline RMSE should grow with horizon; CR should
-flatten it (transient amplification suppressed) even if the holdout nNSE
-move is small — either way it is a report figure.
+CR baselines: worldmodel base −0.4482 (cluster same-machine holdout; Kaggle-era
+base −0.4376), SOFT −0.4595. **Verdict (2026-12-02): no adoption.** CR holdout
+−0.4547 (worse) and the rollout profile shows CR uniformly worse at every
+horizon window (mean rollout RMSE 1.52 vs base 1.06; no flattening).
+Interpretation: in this setting drift is dominated by scenario shift /
+per-day forcing re-anchoring, not latent transient amplification (tau=7
+window, daily forcings) — the paper's mechanism targets long unrolls through
+a dynamics-carrying bottleneck. Confounded by the fine-tune itself (SOFT also
+degraded the holdout); optional λ=0 control arm:
+`python scripts/worldmodel_cr.py --base-ckpt ... --lambda-comm 0 --lambda-norm 0`
 
 ## Results (fill from results/scores.md / holdout runs)
 
@@ -86,8 +92,9 @@ move is small — either way it is a report figure.
 | — | worldmodel base | −0.4376 (Kaggle run) | – | 9bcffd8 |
 | — | worldmodel base (cluster, 2026-12-02) | **−0.4482** ← same-machine CR baseline | – | fbdc76d |
 | — | worldmodel+SOFT | −0.4595 | – | b349aad |
-| 2026-12-01 | **unet_invariant (FOIL-lite)** | **−0.4188** — clears the +0.01 gate over unet (+0.0101); beats LPS by +0.0221 | TBD (parquet built + verified on cluster) | fbdc76d cluster run |
-| — | **worldmodel+CR** | TBD | – | eef0944 |
+| 2026-12-01 | **unet_invariant (FOIL-lite)** | **−0.4188** — clears the +0.01 gate over unet (+0.0101); beats LPS by +0.0221 | parquet built + verified; LB pending | fbdc76d cluster run |
+| 2026-12-02 | **worldmodel+CR (commutativity reg.)** | **−0.4547 vs base −0.4482 — gate NOT cleared** | – | 94a42a6 cluster run |
+| 2026-12-02 | rollout profile (base vs CR, ssp370 2081-, 730 days) | base 1.06 mean / CR 1.52 mean RMSE — **CR worse at every horizon window**; no transient-suppression benefit in this setting | – | 1e22a7d |
 
 ## Implementation notes (why it is built this way)
 
@@ -106,3 +113,26 @@ move is small — either way it is a report figure.
 - CR saves THREE artifacts: the Lightning ckpt (CR hparams), a plain
   WorldModelModule Lightning ckpt for the holdout CLI, and an
   emulator-format save for predict/profiles.
+
+## Kaggle submission (unet_invariant — recommended, one slot)
+
+The parquet is built + verified on the cluster. The laptop's ~/.kaggle has the
+token; the LB target to beat is LPS −0.54241:
+
+```bash
+scp grp15@<cluster>:~/climx-emulator/results/submissions/submission_unet_invariant.parquet \
+    results/submissions/
+python -m climx_project.submission verify results/submissions/submission_unet_invariant.parquet
+python -m climx_project.submission submit results/submissions/submission_unet_invariant.parquet \
+    "FOIL-lite unet (scenario-invariant)"
+# then update the kaggle LB column in results/scores.md
+```
+
+## Follow-ups / loose ends
+
+- Optional λ=0 control arm for the CR negative result (10 min, disentangles
+  "fine-tune hurt" from "CR hurt"): `--lambda-comm 0 --lambda-norm 0`.
+- If FOIL-lite beats LPS on the LB: seed trio (7/42/123) of unet_invariant
+  for an ensemble submission (see docs/EXPERIMENTS.md rules).
+- The corrector add-on (third_party/analog/native/nn_corrector.py) can now be
+  trained on FOIL-lite member fields instead of analog — strongest NN backbone.
