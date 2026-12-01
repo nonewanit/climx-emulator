@@ -80,7 +80,7 @@ move is small — either way it is a report figure.
 | — | lps (linear regression) | −0.4409 | −0.54241 | f917a0d |
 | — | worldmodel base | −0.4376 | – | 9bcffd8 |
 | — | worldmodel+SOFT | −0.4595 | – | b349aad |
-| — | **unet_invariant (FOIL-lite)** | TBD | TBD | eef0944 |
+| 2026-12-01 | **unet_invariant (FOIL-lite)** | **−0.4188** — clears the +0.01 gate over unet (+0.0101); beats LPS by +0.0221 | TBD (parquet built + verified on cluster) | fbdc76d cluster run |
 | — | **worldmodel+CR** | TBD | – | eef0944 |
 
 ## Implementation notes (why it is built this way)
