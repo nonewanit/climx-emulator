@@ -168,7 +168,7 @@ class _StratifiedDataset(Dataset):
                 torch.tensor(self.scen[i], dtype=torch.long))
 
 
-class _StratifiedBatchSampler(torch.utils.data.Sampler):
+class _StratifiedBatchSampler(torch.utils.data.BatchSampler):
     """Yields batches with a balanced scenario mix (FOIL needs all
     environments in every batch — the variance term is otherwise estimated
     from one scenario and the penalty degenerates to noise).
@@ -177,40 +177,62 @@ class _StratifiedBatchSampler(torch.utils.data.Sampler):
     batch size B, every batch carries floor(B/S) (±1) samples per scenario.
     Re-shuffles each epoch (seed + epoch), so shuffle=True semantics are
     preserved; pass NO batch_size/shuffle to the DataLoader — only this
-    batch_sampler."""
+    batch_sampler.
 
-    def __init__(self, scen: np.ndarray, batch_size: int, seed: int = 42):
-        self.batch_size = int(batch_size)
+    CONTRACT (matters): the constructor follows the canonical BatchSampler
+    signature `(sampler, batch_size, drop_last)` — Lightning refuses to
+    inject its distributed sampler wrapper into a custom batch sampler that
+    doesn't match that contract, and re-instantiates it with EXACTLY those
+    three arguments (user-built DataLoaders don't carry Lightning's captured
+    init args). So the scenario ids are NOT constructor state: they are
+    resolved at iteration time from the wrapped sampler's dataset
+    (`data_source.scen`, set by _StratifiedDataset) or directly
+    (`sampler.scenario_ids`). The wrapped sampler is otherwise unused: this
+    sampler builds its own scenario-interleaved order each epoch."""
+
+    def __init__(self, sampler, batch_size: int, drop_last: bool = False,
+                 seed: int = 42):
+        super().__init__(sampler, batch_size, drop_last)
         self.seed = int(seed)
         self._epoch = 0
-        scen = np.asarray(scen)
-        self.groups = [np.where(scen == e)[0] for e in np.unique(scen)]
-        self.n_scen = len(self.groups)
-        if self.n_scen < 2:
+
+    @property
+    def scen(self) -> np.ndarray:
+        """Per-sample scenario ids, resolved from the wrapped sampler."""
+        s = self.sampler
+        scen = getattr(s, "scenario_ids", None)
+        if scen is None:
+            scen = getattr(getattr(s, "data_source", None), "scen", None)
+        if scen is None:
             raise ValueError(
-                f"scenario-stratified training needs >= 2 scenarios, got {self.n_scen}")
-
-    def _total(self):
-        return sum(len(g) for g in self.groups)
-
-    def __len__(self):
-        return int(np.ceil(self._total() / self.batch_size))
+                "_StratifiedBatchSampler needs a sampler whose data_source "
+                "exposes `.scen` (use _StratifiedDataset) or one exposing "
+                "`.scenario_ids` directly")
+        return np.asarray(scen)
 
     def __iter__(self):
+        scen = self.scen
+        groups = [np.where(scen == e)[0] for e in np.unique(scen)]
+        if len(groups) < 2:
+            raise ValueError(
+                f"scenario-stratified training needs >= 2 scenarios, got {len(groups)}")
         rng = np.random.default_rng(self.seed + self._epoch)
         self._epoch += 1
-        # Fresh shuffled copy of each scenario's index list, then round-robin.
-        pools = [list(rng.permutation(g)) for g in self.groups]
+        # Fresh shuffled copy of each scenario's index list, then round-robin:
+        # a flat interleaved order sliced into balanced batches (all full
+        # except possibly the last).
+        pools = [list(rng.permutation(g)) for g in groups]
         order = []
         while any(pools):
             for p in pools:
                 if p:
                     order.append(p.pop())
-            if len(order) >= self.batch_size:
-                yield np.asarray(order[:self.batch_size])
-                order = order[self.batch_size:]
-        if order:
-            yield np.asarray(order)
+        batches = [order[i:i + self.batch_size]
+                   for i in range(0, len(order), self.batch_size)]
+        if self.drop_last and len(batches[-1]) < self.batch_size:
+            batches = batches[:-1]
+        for b in batches:
+            yield np.asarray(b)
 
 
 class UNetInvariantEmulator(UNetEmulator):
@@ -317,10 +339,12 @@ class UNetInvariantEmulator(UNetEmulator):
         train_ds = _StratifiedDataset(x_tr, y_tr, scen_tr)
         val_ds = _StratifiedDataset(x_val, y_val, scen_val)
         batch_size = int(tp.get("batch_size", 64))
-        train_dl = DataLoader(train_ds,
-                              batch_sampler=_StratifiedBatchSampler(
-                                  scen_tr, batch_size, seed=42),
-                              num_workers=int(tp.get("num_workers", 0)))
+        train_dl = DataLoader(
+            train_ds,
+            batch_sampler=_StratifiedBatchSampler(
+                torch.utils.data.SequentialSampler(train_ds),
+                batch_size, seed=42),
+            num_workers=int(tp.get("num_workers", 0)))
         val_dl = DataLoader(val_ds, batch_size=batch_size,
                             shuffle=False,
                             num_workers=int(tp.get("num_workers", 0)))
