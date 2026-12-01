@@ -64,10 +64,12 @@ def main():
     # same convention as RolloutMonitor), and the tau real days BEFORE the
     # window (index < HOLDOUT_START) seed the rollout via init_state.
     # The 8-day head buffer makes that slice safe for any tau <= 7.
+    # NOTE: list-select ([scen], not scalar) — scalar .sel drops the dim and
+    # _to_numpy_per_scenario needs it.
     head = 8
-    X_sl = X_train.sel(forcing_scenario=args.scenario).isel(
+    X_sl = X_train.sel(forcing_scenario=[args.scenario]).isel(
         time=slice(HOLDOUT_START - head, HOLDOUT_START - head + head + args.days))
-    y_sl = y_train.sel(forcing_scenario=args.scenario).isel(
+    y_sl = y_train.sel(forcing_scenario=[args.scenario]).isel(
         time=slice(HOLDOUT_START - head, HOLDOUT_START - head + head + args.days))
     xs = _to_numpy_per_scenario(X_sl)[args.scenario]
     ys = _to_numpy_per_scenario(y_sl)[args.scenario]
