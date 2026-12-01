@@ -57,6 +57,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytorch_lightning as pl
 import torch
 from torch.func import jvp, vjp
 from torch.utils.data import DataLoader
@@ -204,22 +205,32 @@ class PlainRolloutCheckpoint(ModelCheckpoint):
         best = self.best_model_path
         if not best or not Path(best).exists() or not self._plain_path:
             return
-        cr = WorldModelCRModule.load_from_checkpoint(best)
-        clean = {k: v for k, v in cr.hparams.items() if k not in CR_KEYS}
-        plain = WorldModelModule(**clean)
-        plain.load_state_dict(cr.state_dict(), strict=True)
-        torch.save({"state_dict": plain.state_dict(),
-                    "hyper_parameters": dict(plain.hparams)},
-                   self._plain_path)
+        # Manual re-encode: NEVER construct a LightningModule inside a
+        # callback hook — save_hyperparameters() walks the call-stack frames
+        # to collect init args, and callback frames (fn(trainer, ..., *args))
+        # break that introspection (KeyError: 'args', seen on the cluster).
+        # The Lightning ckpt on disk already carries state_dict +
+        # hyper_parameters; strip the CR keys and re-save verbatim.
+        best_ckpt = torch.load(best, map_location="cpu", weights_only=False)
+        clean = {k: v for k, v in best_ckpt["hyper_parameters"].items()
+                 if k not in CR_KEYS}
+        torch.save({"state_dict": best_ckpt["state_dict"],
+                    "hyper_parameters": clean,
+                    "pytorch-lightning_version": pl.__version__,
+                    "epoch": 0, "global_step": 0}, self._plain_path)
 
 
 def _save_plain(module: WorldModelCRModule, path: Path) -> None:
-    """Write a WorldModelModule-compatible Lightning ckpt (parent signature)."""
+    """Write a WorldModelModule-compatible Lightning ckpt (parent signature).
+
+    Manual dict write — no WorldModelModule construction (see
+    PlainRolloutCheckpoint: save_hyperparameters() frame-walking is unsafe
+    outside a plain module-level call stack)."""
     clean = {k: v for k, v in module.hparams.items() if k not in CR_KEYS}
-    plain = WorldModelModule(**clean)
-    plain.load_state_dict(module.state_dict(), strict=True)
-    torch.save({"state_dict": plain.state_dict(),
-                "hyper_parameters": dict(plain.hparams)}, path)
+    torch.save({"state_dict": module.state_dict(),
+                "hyper_parameters": clean,
+                "pytorch-lightning_version": pl.__version__,
+                "epoch": 0, "global_step": 0}, path)
 
 
 def main():

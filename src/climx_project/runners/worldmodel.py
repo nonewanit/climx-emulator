@@ -56,6 +56,10 @@ def run(cfg, dataset, X_train, y_train, metadata, X_test) -> dict:
 
     trainer_params = dict(cfg.experiment.trainer)
     model_dir = Path(cfg.experiment.get("model_dir") or str(paths.MODELS_DIR / "worldmodel"))
+    if not model_dir.is_absolute():
+        # Hydra chdirs into the per-run dir; a relative override would land
+        # under results/runs/<override_dirname>/... — anchor to the repo root.
+        model_dir = paths.PROJECT_ROOT / model_dir
     trainer_params["model_path"] = str(model_dir)
 
     wandb_logger = monitoring.build_logger(getattr(cfg.experiment, "logger", None))

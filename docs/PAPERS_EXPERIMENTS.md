@@ -45,8 +45,13 @@ selection — the SOFT protocol) with the two penalties applied every
 
 ```bash
 # 0) base checkpoint (skip if results/models/worldmodel_base/worldmodel.ckpt exists)
+#    NOTE: model_dir overrides passed to train.py MUST be ABSOLUTE paths —
+#    Hydra chdirs into results/runs/<override_dirname>/ before the runner
+#    resolves them, so a relative path lands inside the run dir. (The runners
+#    now anchor relative overrides to the repo root, but absolute is still
+#    the safe habit — and older checkouts don't have the fix.)
 python train.py experiment=worldmodel experiment.record=false \
-    experiment.model_dir=results/models/worldmodel_base \
+    experiment.model_dir=/workspace/groups/grp15/climx-emulator/results/models/worldmodel_base \
     experiment.logger.backend=none
 
 # 1) CR fine-tune (paper KdV hyperparameters as defaults)
@@ -78,7 +83,8 @@ move is small — either way it is a report figure.
 |---|---|---|---|---|
 | — | unet (ERM baseline) | −0.4289 | −0.54374 | 44421a9 |
 | — | lps (linear regression) | −0.4409 | −0.54241 | f917a0d |
-| — | worldmodel base | −0.4376 | – | 9bcffd8 |
+| — | worldmodel base | −0.4376 (Kaggle run) | – | 9bcffd8 |
+| — | worldmodel base (cluster, 2026-12-02) | **−0.4482** ← same-machine CR baseline | – | fbdc76d |
 | — | worldmodel+SOFT | −0.4595 | – | b349aad |
 | 2026-12-01 | **unet_invariant (FOIL-lite)** | **−0.4188** — clears the +0.01 gate over unet (+0.0101); beats LPS by +0.0221 | TBD (parquet built + verified on cluster) | fbdc76d cluster run |
 | — | **worldmodel+CR** | TBD | – | eef0944 |
