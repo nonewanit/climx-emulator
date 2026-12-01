@@ -1,0 +1,47 @@
+# FOIL-lite U-Net: scenario-invariant risk penalty (arXiv:2406.09130, FOIL).
+# Same U-Net backbone as unet.yaml; the train loss adds
+#   L = mean_e R_e + lambda_invariance * Var_e(R_e)
+# where R_e is the weighted-MSE risk of training scenario e in the batch
+# (ssp126 / ssp370 / ssp585 are FOIL's environments — real labels, no
+# environment inference needed). Batches are scenario-stratified. val_loss
+# stays the plain weighted MSE, so early stopping and the holdout score are
+# directly comparable with `unet`.
+#
+# Baselines (results/scores.md): unet -0.4289 local, lps -0.4409 local /
+# -0.5424 LB. Adoption gate: >= +0.01 local nNSE over unet.
+name: unet_invariant
+runner:
+  _target_: climx_project.runners.unet_invariant.run
+seed: 42
+model:
+  _target_: climx_project.models.unet_invariant.UNetInvariantEmulator
+  model_params:
+    n_in: 22
+    n_out: 7
+    base_channels: 64
+    learning_rate: 0.001
+    variable_weights: [1.0, 1.5, 0.5, 0.5, 1.5, 1.5, 1.5]
+    pad_to: [16, 32]
+    skip_connections: false   # lite A/B verdict (unet, 2026-11-07)
+    forcing_head: false
+    scalar_head: false
+    lambda_invariance: 0.1    # FOIL Eq. 10 third term weight. Grid if flat:
+                              # experiment.model.model_params.lambda_invariance={0.03,0.1,0.3}
+    irn_loss: false           # FOIL's IRN surrogate loss on the train risk
+                              # (Eq. 3-4). Keep off first; A/B separately.
+trainer:
+  max_epochs: 5
+  batch_size: 64
+  num_workers: 2     # Kaggle GPU: 2; local CPU smoke: override to 0
+  accelerator: auto  # GPU when present, CPU otherwise
+  max_days: 0        # >0 = smoke run on the first N days per scenario
+  early_stop_patience: 3
+  metric_weights: false
+
+logger:
+  backend: tensorboard   # local dashboard; switch to wandb for cloud runs
+  project: ClimX
+  name: unet-invariant-lite
+
+record: true
+model_dir: null   # null -> results/models/unet_invariant (runner default)
