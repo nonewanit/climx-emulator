@@ -613,8 +613,16 @@ class WorldModelEmulator(Emulator):
             raise RuntimeError("empty window dataset — need >= tau+1 days per "
                                "scenario (raise max_days or lower tau)")
 
+        # Block-local batching (the U-Net's _BlockSampler): a random batch
+        # otherwise touches ~24 different zarr blocks and thrashes the LRU
+        # (~800 MB re-reads per batch from the shared disk — observed
+        # ~2 s/step and ~20 min/epoch). Block-local batches touch one block.
+        from .unet import _BlockSampler
+        train_samples = [(scen, int(t)) for scen in scenarios
+                         for t in tr_idx[scen][::step]]
         train_dl = DataLoader(train_ds, batch_size=int(tp.get("batch_size", 64)),
-                              shuffle=True,
+                              shuffle=False,
+                              sampler=_BlockSampler(train_samples, 128),
                               num_workers=int(tp.get("num_workers", 2)),
                               persistent_workers=False)
         val_dl = DataLoader(val_ds, batch_size=int(tp.get("batch_size", 64)),
