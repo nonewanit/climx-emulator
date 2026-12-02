@@ -33,6 +33,7 @@ raw-space RMSE per day — `rollout_profile` is directly physical.
 """
 
 import logging
+import time
 from pathlib import Path
 
 import numpy as np
@@ -465,13 +466,10 @@ class WorldModelEmulator(Emulator):
     # ------------------------------------------------------------- training
 
     def fit(self, X_train, y_train, trainer_params=None, **kwargs):
-        # The zarr-cache path (full-res) is not ported yet; windows need a
-        # windowed cache dataset. Lite-first per the proposal's staging.
+        # Cache-based dispatch: pass the cache DIR instead of datasets and
+        # the windowed cache path is used (full-res training, cluster).
         if isinstance(X_train, (str, Path)):
-            raise NotImplementedError(
-                "worldmodel.fit from a cache dir is not implemented yet; "
-                "pass the preprocessed lite datasets (the windowed cache "
-                "dataset comes with the full-res port).")
+            return self._fit_cached(Path(X_train), trainer_params)
         self.feature_vars = list(X_train.data_vars)
         self.target_vars = list(y_train.data_vars)
         if self.feature_vars != FORCING_VARIABLE_ORDER:
@@ -571,6 +569,140 @@ class WorldModelEmulator(Emulator):
             lambda ckpt: WorldModelModule.load_from_checkpoint(ckpt),
             train_dl, val_dl, tp)
 
+    # ---------------------------------------------------- full-res cache fit
+
+    def _fit_cached(self, cache_dir, trainer_params=None):
+        """Full-res (192x288) fit from the fp16 scenario-pure cache.
+
+        train = 2015..2080, val = 2081..2100 (windows always have real
+        history — the cache holds real y everywhere). Model selection stays
+        rollout-aware (RolloutMonitor on a 60-day warm-started window).
+        """
+        tp = dict(trainer_params or {})
+        tau = int(self.model_params.get("tau", 7))
+        scenarios = list(tp.get("scenarios", ["ssp126", "ssp370", "ssp585"]))
+        max_days = int(tp.get("max_days", 0) or 0)
+        step = int(tp.get("sample_step", 1))
+
+        self.feature_vars = list(FORCING_VARIABLE_ORDER)
+        self.target_vars = list(TARGET_VARIABLE_ORDER)
+
+        cut = 24090  # (2081-2015)*365 — the shared val boundary
+        tr_idx, val_idx = {}, {}
+        for scen in scenarios:
+            t_len = len(xr.open_zarr(sorted(
+                (cache_dir / f"X_{scen}").glob("*.zarr"))[0]
+                if (cache_dir / f"X_{scen}").is_dir()
+                else sorted(cache_dir.glob(f"X_*_{scen}.zarr"))[0]).time)
+            end = min(cut, t_len) if not max_days else min(max_days, t_len)
+            tr_idx[scen] = np.arange(tau, end)
+            if not max_days:
+                val_idx[scen] = np.arange(cut, t_len)
+        if max_days:
+            for scen in scenarios:  # smoke: carve the val window off the tail
+                t_len = len(tr_idx[scen]) + tau
+                v0 = max(tau + 2, t_len - max_days // 4)
+                val_idx[scen] = np.arange(v0, t_len)
+                tr_idx[scen] = np.arange(tau, v0)
+
+        train_ds = _CacheWindowDataset(cache_dir, scenarios, tr_idx, tau, step=step)
+        val_ds = _CacheWindowDataset(cache_dir, scenarios, val_idx, tau)
+        logger.info("full-res windows: train %d, val %d (tau=%d, step=%d)",
+                    len(train_ds), len(val_ds), tau, step)
+        if len(train_ds) == 0 or len(val_ds) == 0:
+            raise RuntimeError("empty window dataset — need >= tau+1 days per "
+                               "scenario (raise max_days or lower tau)")
+
+        train_dl = DataLoader(train_ds, batch_size=int(tp.get("batch_size", 64)),
+                              shuffle=True,
+                              num_workers=int(tp.get("num_workers", 2)),
+                              persistent_workers=False)
+        val_dl = DataLoader(val_ds, batch_size=int(tp.get("batch_size", 64)),
+                            shuffle=False,
+                            num_workers=int(tp.get("num_workers", 2)))
+
+        if tp.get("rollout_monitor"):
+            from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint
+
+            scen = "ssp370" if "ssp370" in scenarios else scenarios[0]
+            days = int(tp.get("rollout_days", 60))
+            v0 = int(val_idx[scen][0])
+            Xw, yw, init = _extract_cache_window(cache_dir, scen, v0, days, tau)
+            logger.info("rollout monitor: %d days, scenario %s, warm start "
+                        "from real state", days, scen)
+            model_path = str(Path(tp.get("model_path", "results/models/worldmodel")))
+            tp["callbacks"] = [
+                RolloutMonitor(Xw, yw, init),
+                ModelCheckpoint(monitor="val_rollout_rmse", mode="min",
+                                save_top_k=1, save_last=False,
+                                dirpath=model_path,
+                                filename="best-rollout-{epoch:02d}-{val_rollout_rmse:.4f}"),
+                EarlyStopping(monitor="val_rollout_rmse", mode="min",
+                              patience=int(tp.get("rollout_patience", 8)),
+                              min_delta=1e-4, verbose=True,
+                              check_on_train_epoch_end=False),
+            ]
+
+        self.model = run_trainer(
+            self.model,
+            lambda ckpt: WorldModelModule.load_from_checkpoint(ckpt),
+            train_dl, val_dl, tp)
+
+    # ------------------------------------------- full-res streaming predict
+
+    def _predict_fullres_stream(self, X, arr, device, init_state, n_time, tau,
+                                time_chunk=256):
+        """86-year autoregressive rollout streamed to a staged zarr (the
+        U-Net's layout) so evaluate_pass1/reversal/indices run unchanged."""
+        import tempfile
+        from climx_project.cacheio import zarr_fp16_encoding
+
+        stage_path = Path(tempfile.mkdtemp(prefix="pred_stage_wm_")) / "pred.zarr"
+        stage_enc = zarr_fp16_encoding()
+        feat_cache: dict[int, torch.Tensor] = {}
+        if init_state is not None:
+            _seed_feat_cache(self.model, init_state, tau, device, feat_cache)
+        elif self.warm_start_states:
+            year = int(X["time"].dt.year.values[0])
+            init = self.warm_start_states.get(year)
+            if init is not None:
+                _seed_feat_cache(self.model, init, tau, device, feat_cache)
+                logger.info("warm start from real state (year %d)", year)
+
+        out_buf = np.empty((time_chunk, len(self.target_vars),
+                            arr.shape[2], arr.shape[3]), dtype=np.float32)
+        first = True
+        written = 0
+        t0 = time.time()
+        with torch.no_grad():
+            for t in range(n_time):
+                if t % 500 == 0:
+                    logger.info("rollout day %d/%d (%.1f min)",
+                                t, n_time, (time.time() - t0) / 60)
+                f = torch.from_numpy(arr[t]).unsqueeze(0).to(device)
+                feats = [feat_cache.get(t - tau + k) for k in range(tau)]
+                pred, pred_feat = self.model.rollout_step(f, feats)
+                feat_cache[t] = pred_feat
+                feat_cache.pop(t - tau, None)
+                out_buf[t - written] = pred[0].cpu().numpy()
+                if (t - written + 1) == time_chunk or t == n_time - 1:
+                    n_done = t - written + 1
+                    tcoord = X["time"].isel(time=slice(written, t + 1))
+                    ds_chunk = xr.Dataset(
+                        {v: (("time", "lat", "lon"), out_buf[:n_done, i])
+                         for i, v in enumerate(self.target_vars)},
+                        coords={"time": tcoord, "lat": X["lat"], "lon": X["lon"]},
+                    ).chunk({"time": 128, "lat": -1, "lon": -1})
+                    enc = {v: stage_enc for v in ds_chunk.data_vars}
+                    if first:
+                        ds_chunk.to_zarr(stage_path, mode="w", encoding=enc)
+                        first = False
+                    else:
+                        ds_chunk.to_zarr(stage_path, mode="a", append_dim="time")
+                    written = t + 1
+                    del ds_chunk
+        return xr.open_zarr(stage_path, chunks={"time": 365})
+
     # ------------------------------------------------------------- inference
 
     def predict(self, X, *, target_vars=None, init_state=None):
@@ -605,6 +737,9 @@ class WorldModelEmulator(Emulator):
         n_time = arr.shape[0]
         tau = self.model.tau
         h_grid, w_grid = arr.shape[2], arr.shape[3]
+
+        if h_grid == 192 and w_grid == 288:
+            return self._predict_fullres_stream(X, arr, device, init_state, n_time, tau)
 
         if init_state is None and self.warm_start_states:
             year = int(X["time"].dt.year.values[0])
@@ -752,3 +887,104 @@ def _seed_feat_cache(model, init_state, tau, device, feat_cache):
         for k in range(tau):
             frame = init[k:k + 1]                      # (1, 7, H, W)
             feat_cache[k - tau] = model.encode_state(model._pad(frame))
+
+
+# ---------------------------------------------------------------------------
+# Full-res (192x288) cache path — cluster. Mirrors the U-Net's _CacheDataset
+# block-LRU streaming (unet.py) extended to tau-day windows.
+# ---------------------------------------------------------------------------
+
+class _CacheWindowDataset(Dataset):
+    """Map-style (f_t, history, y_t) windows over the fp16 scenario-pure cache.
+
+    Same block-LRU streaming as the U-Net's _CacheDataset: each zarr time-block
+    is loaded once into an LRU buffer and its days served from memory. Windows
+    may straddle a block boundary (day t-tau in the previous block); the LRU
+    keeps several blocks so the straddle is served from memory too.
+    """
+
+    def __init__(self, cache_dir, scenarios, day_indices, tau, step=1,
+                 block_days=128, cache_blocks=8):
+        self.tau = int(tau)
+        self.block_days = block_days
+        self.cache = {}
+        self.lru = []
+        self.cache_blocks = cache_blocks
+        self.x_paths, self.y_paths, self.time, self.groups = {}, {}, {}, {}
+        import zarr
+        for scen in scenarios:
+            self.x_paths[scen] = sorted((cache_dir / f"X_{scen}").glob("*.zarr")) \
+                if (cache_dir / f"X_{scen}").is_dir() \
+                else sorted(cache_dir.glob(f"X_*_{scen}.zarr"))
+            self.y_paths[scen] = sorted(cache_dir.glob(f"Y_*_{scen}.zarr")) or \
+                sorted(cache_dir.glob(f"y_*_{scen}.zarr"))
+            if not self.x_paths[scen] or not self.y_paths[scen]:
+                raise FileNotFoundError(
+                    f"No cache files for scenario {scen} under {cache_dir}")
+            self.groups[scen] = {}
+            for p in self.x_paths[scen] + self.y_paths[scen]:
+                g = zarr.open_group(str(p), mode="r")
+                var = next(k for k in g.array_keys() if g[k].ndim == 3)
+                self.groups[scen][str(p)] = (g, var)
+            self.time[scen] = xr.open_zarr(self.x_paths[scen][0]).time.values
+        self.samples = [(scen, int(t)) for scen in scenarios
+                        for t in day_indices[scen][::step]]
+
+    def __len__(self):
+        return len(self.samples)
+
+    def _block(self, scen, block):
+        key = (scen, block)
+        if key in self.cache:
+            return self.cache[key]
+        t0 = block * self.block_days
+        t1 = min(t0 + self.block_days, len(self.time[scen]))
+        tsel = slice(t0, t1)
+
+        def read_var(p):
+            g, var = self.groups[scen][str(p)]
+            arr = g[var][tsel].astype(np.float32)
+            if arr.shape[0] == 0:
+                raise RuntimeError(f"{Path(p).name}: empty read at time {tsel}")
+            return arr
+
+        x_block = np.stack([read_var(p) for p in self.x_paths[scen]], axis=1)
+        y_block = np.stack([read_var(p) for p in self.y_paths[scen]], axis=1)
+        self.cache[key] = (x_block, y_block)
+        self.lru.append(key)
+        while len(self.lru) > self.cache_blocks:
+            self.cache.pop(self.lru.pop(0), None)
+        return self.cache[key]
+
+    def _day(self, scen, t):
+        block = t // self.block_days
+        x_block, y_block = self._block(scen, block)
+        off = t - block * self.block_days
+        return x_block[off], y_block[off]
+
+    def __getitem__(self, i):
+        scen, t = self.samples[i]
+        f = self._day(scen, t)[0]
+        hist = np.stack([self._day(scen, t - self.tau + k)[1]
+                         for k in range(self.tau)])
+        y = self._day(scen, t)[1]
+        return (torch.from_numpy(f), torch.from_numpy(hist),
+                torch.from_numpy(y))
+
+
+def _extract_cache_window(cache_dir, scen, t0, n_days, tau):
+    """(X, y, init) numpy arrays for a rollout-monitor window straight from
+    the cache: X (n_days, F, H, W), y (n_days, 7, H, W), init (tau, 7, H, W)
+    = the real state ending at t0."""
+    ds = _CacheWindowDataset(cache_dir, [scen],
+                             {scen: np.arange(t0, t0 + n_days)}, tau)
+    xs, ys, hs = [], [], []
+    for i in range(len(ds)):
+        f, h, y = ds[i]
+        xs.append(f.numpy()); ys.append(y.numpy()); hs.append(h.numpy()[-1])
+    # init: real states t0-tau .. t0-1 (the first window's history)
+    f0, h0, y0 = ds[0]
+    init = h0.numpy()
+    return (np.stack(xs), np.stack(ys), init)
+
+
