@@ -150,7 +150,12 @@ def main():
 
     devices = pick_devices(args.devices)
     trainer_params = dict(
-        max_epochs=args.epochs, batch_size=args.batch, num_workers=2,
+        max_epochs=args.epochs, batch_size=args.batch,
+        # num_workers=0: workers re-fork every epoch from a process that
+        # already has active dask/zarr threads -> deadlock at epoch 2
+        # (observed: GPU0 busy / GPU1 idle forever). Inline loading keeps
+        # the block-LRU reads in the main process.
+        num_workers=0,
         sample_step=args.sample_step, scenarios=train_scenarios,
         max_days=args.max_days, accelerator="gpu", devices=devices,
         strategy="ddp" if devices > 1 else "auto",
